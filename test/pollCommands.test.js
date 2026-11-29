@@ -2726,71 +2726,259 @@ describe('pollCommands', () => {
         assert.equal(sched.checkpoints[2].checkpointTime, new Date('2026-10-22T17:45:00.000Z').getTime()); // 10:45 PDT
       });
 
-      it('Case 2 Option B (morning 7:30 AM match): pulls deadline to quietStart-5m (9:55 PM night before, warn 9:50 PM)', async () => {
-        // Poll 1: 3-day advance (Wed 10:00 PDT -> Sat 07:30 PDT): 70% Fri 10:39 PDT, 80% Fri 17:36 PDT, 90% pulled to Fri 21:55 PDT
-        const cLong = new Date('2026-10-21T17:00:00.000Z').getTime();
+      it('Case 2 Option B (morning 7:30 AM match, 11 PM quiet hours): releases 1/hr from 5 PM with 6h min voting window and final 10:55 PM sweep', async () => {
+        const quiet11pm = groupsConfig.parseQuietHours('23:00-07:00');
         const pSatMorning = new Date('2026-10-24T14:30:00.000Z').getTime(); // Sat Oct 24 07:30 PDT
-        const schedLong = computeCourtReleaseSchedule(
-          { createdAt: new Date(cLong).toISOString(), playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' },
-          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
-        );
-        assert.equal(schedLong.optionBApplied, true);
-        assert.deepEqual(schedLong.checkpoints.map((c) => c.milestone), [70, 80, 90]);
-        assert.equal(schedLong.checkpoints[2].warningTime, new Date('2026-10-24T04:50:00.000Z').getTime()); // Fri 21:50 PDT
-        assert.equal(schedLong.checkpoints[2].checkpointTime, new Date('2026-10-24T04:55:00.000Z').getTime()); // Fri 21:55 PDT
 
-        // Poll 2: Medium/short order created Fri 10:00 PDT -> Sat 07:30 PDT: collapses to single Fri 21:55 PDT release
-        const cFri = new Date('2026-10-23T17:00:00.000Z').getTime();
-        const schedShort = computeCourtReleaseSchedule(
-          { createdAt: new Date(cFri).toISOString(), playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' },
-          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
-        );
-        assert.equal(schedShort.optionBApplied, true);
-        assert.equal(schedShort.checkpoints.length, 1);
-        assert.equal(schedShort.checkpoints[0].milestone, 90);
-        assert.equal(schedShort.checkpoints[0].warningTime, new Date('2026-10-24T04:50:00.000Z').getTime());
-        assert.equal(schedShort.checkpoints[0].checkpointTime, new Date('2026-10-24T04:55:00.000Z').getTime());
+        // 1) Multi-day advance (Wed 09:00 PDT / Thu 20:45 PDT) and Fri 11:00 PDT -> full 5 PM..10 PM hourly + 10:55 PM final
+        const cWed = new Date('2026-10-21T16:00:00.000Z').getTime();
+        const cThuEvening = new Date('2026-10-23T03:45:00.000Z').getTime();
+        const cFri11am = new Date('2026-10-23T18:00:00.000Z').getTime();
+        for (const cMs of [cWed, cThuEvening, cFri11am]) {
+          const sched = computeCourtReleaseSchedule(
+            { createdAt: new Date(cMs).toISOString(), playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' },
+            { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+          );
+          assert.equal(sched.optionBApplied, true);
+          assert.equal(sched.withinCutoffAtCreation, false);
+          assert.deepEqual(
+            sched.checkpoints.map((c) => c.milestone),
+            ['5pm', '6pm', '7pm', '8pm', '9pm', '10pm', 'before_quiet']
+          );
+          assert.equal(sched.checkpoints[0].warningTime, new Date('2026-10-23T23:55:00.000Z').getTime()); // Fri 16:55 PDT
+          assert.equal(sched.checkpoints[0].checkpointTime, new Date('2026-10-24T00:00:00.000Z').getTime()); // Fri 17:00 PDT
+          assert.equal(sched.checkpoints[0].isFinal, false);
+          const last = sched.checkpoints[sched.checkpoints.length - 1];
+          assert.equal(last.isFinal, true);
+          assert.equal(last.warningTime, new Date('2026-10-24T05:50:00.000Z').getTime()); // Fri 22:50 PDT
+          assert.equal(last.checkpointTime, new Date('2026-10-24T05:55:00.000Z').getTime()); // Fri 22:55 PDT
+        }
 
-        // Verify end-to-end execution fires warning at 21:50 PDT and cancels at 21:55 PDT
+        // 2) Afternoon creations honor 6h minimum voting window before first hourly drop
+        const schedNoon = computeCourtReleaseSchedule(
+          { createdAt: '2026-10-23T19:00:00.000Z', playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' }, // Fri 12:00 PDT
+          { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.deepEqual(schedNoon.checkpoints.map((c) => c.milestone), ['6pm', '7pm', '8pm', '9pm', '10pm', 'before_quiet']);
+
+        const sched2pm = computeCourtReleaseSchedule(
+          { createdAt: '2026-10-23T21:00:00.000Z', playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' }, // Fri 14:00 PDT
+          { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.deepEqual(sched2pm.checkpoints.map((c) => c.milestone), ['8pm', '9pm', '10pm', 'before_quiet']);
+
+        const sched4pm = computeCourtReleaseSchedule(
+          { createdAt: '2026-10-23T23:00:00.000Z', playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' }, // Fri 16:00 PDT
+          { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.deepEqual(sched4pm.checkpoints.map((c) => c.milestone), ['10pm', 'before_quiet']);
+
+        // 3) 5:00 PM – < 7:00 PM window runs single 10:55 PM final sweep
+        for (const cIso of ['2026-10-24T00:00:00.000Z', '2026-10-24T01:45:00.000Z']) { // Fri 17:00 PDT, 18:45 PDT
+          const schedWindow = computeCourtReleaseSchedule(
+            { createdAt: cIso, playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' },
+            { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+          );
+          assert.equal(schedWindow.withinCutoffAtCreation, false);
+          assert.equal(schedWindow.optionBApplied, true);
+          assert.deepEqual(schedWindow.checkpoints.map((c) => c.milestone), ['before_quiet']);
+          assert.equal(schedWindow.checkpoints[0].isFinal, true);
+          assert.equal(schedWindow.checkpoints[0].warningTime, new Date('2026-10-24T05:50:00.000Z').getTime());
+          assert.equal(schedWindow.checkpoints[0].checkpointTime, new Date('2026-10-24T05:55:00.000Z').getTime());
+        }
+
+        // 4) End-to-end execution: 3 courts booked, 4 players (2 extra) -> cancels 1 court at 5 PM, 1 at 6 PM, stops at 7 PM
         const origGetQh = groupsConfig.getQuietHours;
         const origCancel = scvcc.cancelCourtReservation;
-        groupsConfig.getQuietHours = () => quietDefault;
+        groupsConfig.getQuietHours = () => quiet11pm;
         const cancelledIds = [];
         scvcc.cancelCourtReservation = async (id) => { cancelledIds.push(id); return { success: true }; };
         const sent = [];
         const mockSock = { sendMessage: async (jid, msg) => sent.push({ jid, msg }) };
+        const voteBuffer = new Map();
+        for (let i = 1; i <= 4; i++) {
+          voteBuffer.set(`v${i}@s.whatsapp.net`, {
+            pollUpdateMessageKey: { remoteJid: 'group_morning@g.us', participant: `v${i}@s.whatsapp.net` },
+            vote: { selectedOptions: [makeOptHash(`P${i}`)] }
+          });
+        }
         const pollState = {
           remoteJid: 'group_morning@g.us',
-          createdAt: new Date(cFri).toISOString(),
+          createdAt: new Date(cFri11am).toISOString(),
           playAt: new Date(pSatMorning).toISOString(),
-          options: ['P1', 'P2', 'P3', 'P4'],
-          size: 4,
+          options: Array.from({ length: 12 }, (_, i) => `P${i + 1}`),
+          size: 12,
           type: 'fixed',
           status: 'active',
-          prebookedCourts: [{ court: 'Court 1', player: 'P1' }],
-          advanceBookedCourts: [{ court: 'Court 1', reservationId: '195152' }],
+          prebookedCourts: [
+            { court: 'Court 1', player: 'P1' },
+            { court: 'Court 2', player: 'P2' },
+            { court: 'Court 3', player: 'P3' }
+          ],
+          advanceBookedCourts: [
+            { court: 'Court 1', reservationId: '195151' },
+            { court: 'Court 2', reservationId: '195152' },
+            { court: 'Court 3', reservationId: '195153' }
+          ],
           courtReleaseWarningsSent: [],
           courtReleasesDone: [],
-          voteBuffer: new Map()
+          voteBuffer
         };
-        const ctx = { messageStore: new Map(), persistPolls: () => {} };
+        const messageStore = new Map([
+          ['group_morning@g.us:poll_optB_hourly', { pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) } }]
+        ]);
+        const ctx = { messageStore, persistPolls: () => {} };
         try {
-          await checkCourtReleasesForPoll(mockSock, 'poll_optB', pollState, ctx, new Date('2026-10-24T04:50:00.000Z').getTime());
+          // 4:55 PM warn -> Court 3 only
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-23T23:55:00.000Z').getTime());
           assert.equal(sent.length, 1);
-          assert.match(sent[0].msg.text, /5 mins/);
+          assert.match(sent[0].msg.text, /Court 3.*5 mins/);
           assert.equal(cancelledIds.length, 0);
 
-          await checkCourtReleasesForPoll(mockSock, 'poll_optB', pollState, ctx, new Date('2026-10-24T04:55:00.000Z').getTime());
-          assert.deepEqual(cancelledIds, ['195152']);
-          assert.equal(pollState.prebookedCourts.length, 0);
+          // 5:00 PM cancel -> Court 3 only
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-24T00:00:00.000Z').getTime());
+          assert.deepEqual(cancelledIds, ['195153']);
+          assert.equal(pollState.prebookedCourts.length, 2);
+
+          // 5:55 PM warn -> Court 2
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-24T00:55:00.000Z').getTime());
+          assert.match(sent[sent.length - 1].msg.text, /Court 2.*5 mins/);
+
+          // 6:00 PM cancel -> Court 2; 1 court remains for 4 players
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-24T01:00:00.000Z').getTime());
+          assert.deepEqual(cancelledIds, ['195153', '195152']);
+          assert.equal(pollState.prebookedCourts.length, 1);
+
+          // 6:55 PM / 7:00 PM -> extraCourts === 0, stops sending warnings or cancelling
+          const sentBefore7 = sent.length;
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-24T01:55:00.000Z').getTime());
+          await checkCourtReleasesForPoll(mockSock, 'poll_optB_hourly', pollState, ctx, new Date('2026-10-24T02:00:00.000Z').getTime());
+          assert.equal(sent.length, sentBefore7);
+          assert.equal(pollState.prebookedCourts.length, 1);
+
+          // 5) 5:00 PM – < 7:00 PM creation (6:00 PM PDT) warns at 10:50 PM and cancels all remaining extra courts at 10:55 PM
+          const windowCancelledIds = [];
+          const windowSent = [];
+          scvcc.cancelCourtReservation = async (id) => { windowCancelledIds.push(id); return { success: true }; };
+          const windowSock = { sendMessage: async (jid, msg) => windowSent.push({ jid, msg }) };
+          const windowPoll = {
+            remoteJid: 'group_morning@g.us',
+            createdAt: '2026-10-24T01:00:00.000Z', // Fri 18:00 PDT
+            playAt: new Date(pSatMorning).toISOString(),
+            options: Array.from({ length: 8 }, (_, i) => `P${i + 1}`),
+            size: 8,
+            type: 'fixed',
+            status: 'active',
+            prebookedCourts: [{ court: 'Court 1', player: 'P1' }, { court: 'Court 2', player: 'P2' }],
+            advanceBookedCourts: [{ court: 'Court 1', reservationId: '195161' }, { court: 'Court 2', reservationId: '195162' }],
+            courtReleaseWarningsSent: [],
+            courtReleasesDone: [],
+            voteBuffer: new Map()
+          };
+          await checkCourtReleasesForPoll(windowSock, 'poll_optB_window', windowPoll, ctx, new Date('2026-10-24T05:50:00.000Z').getTime());
+          assert.equal(windowSent.length, 1);
+          assert.match(windowSent[0].msg.text, /Court 1 and Court 2.*5 mins/);
+          assert.equal(windowCancelledIds.length, 0);
+
+          await checkCourtReleasesForPoll(windowSock, 'poll_optB_window', windowPoll, ctx, new Date('2026-10-24T05:55:00.000Z').getTime());
+          assert.deepEqual(windowCancelledIds, ['195162', '195161']);
+          assert.equal(windowPoll.prebookedCourts.length, 0);
+          assert.equal(windowPoll.status, 'stopped');
         } finally {
           groupsConfig.getQuietHours = origGetQh;
           scvcc.cancelCourtReservation = origCancel;
         }
       });
 
-      it('handles 11:15 AM wake-up boundary, quiet-hours-created fallback, and disabled quiet hours cleanly', () => {
-        // 1) 11:15 AM PDT match: latestSafe = 07:00 PDT (warn 06:55 PDT), hardCutoff = 07:15 PDT.
+      it('skips auto-cancel and alerts once for morning polls created at/after 7:00 PM night before', async () => {
+        const quiet11pm = groupsConfig.parseQuietHours('23:00-07:00');
+        const pSatMorning = new Date('2026-10-24T14:30:00.000Z').getTime(); // Sat 07:30 PDT
+
+        for (const cIso of ['2026-10-24T02:00:00.000Z', '2026-10-24T03:45:00.000Z', '2026-10-24T05:30:00.000Z']) { // Fri 19:00, 20:45, 22:30 PDT
+          const sched = computeCourtReleaseSchedule(
+            { createdAt: cIso, playAt: new Date(pSatMorning).toISOString(), remoteJid: 'group1@g.us' },
+            { quietHours: quiet11pm, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+          );
+          assert.equal(sched.withinCutoffAtCreation, true);
+          assert.equal(sched.reason, 'too_close_to_quiet_hours');
+          assert.equal(sched.optionBApplied, true);
+          assert.equal(sched.checkpoints.length, 0);
+        }
+
+        const c7pm = new Date('2026-10-24T02:00:00.000Z').getTime(); // Fri 19:00 PDT
+        const origGetQh = groupsConfig.getQuietHours;
+        const origCancel = scvcc.cancelCourtReservation;
+        const origNotify = courtCommands.sendBookingNotifications;
+        groupsConfig.getQuietHours = () => quiet11pm;
+        let cancelCalled = false;
+        const notifications = [];
+        const sent = [];
+        scvcc.cancelCourtReservation = async () => { cancelCalled = true; return { success: true }; };
+        courtCommands.sendBookingNotifications = async (sock, chatId, msg) => { notifications.push({ chatId, msg }); };
+        const mockSock = { sendMessage: async (jid, msg) => sent.push({ jid, msg }) };
+        const pollState = {
+          remoteJid: 'group1@g.us',
+          createdAt: new Date(c7pm).toISOString(),
+          playAt: new Date(pSatMorning).toISOString(),
+          options: ['P1', 'P2', 'P3', 'P4'],
+          size: 4,
+          type: 'fixed',
+          status: 'active',
+          prebookedCourts: [{ court: 'Court 1', player: 'P1' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: '195199' }],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          voteBuffer: new Map()
+        };
+        const ctx = { messageStore: new Map(), persistPolls: () => {} };
+        try {
+          await checkCourtReleasesForPoll(mockSock, 'poll_7pm_skip', pollState, ctx, c7pm + 30 * 60 * 1000);
+          await checkCourtReleasesForPoll(mockSock, 'poll_7pm_skip', pollState, ctx, new Date('2026-10-24T05:55:00.000Z').getTime());
+          assert.equal(cancelCalled, false);
+          assert.equal(pollState.prebookedCourts.length, 1);
+          assert.equal(sent.length, 0);
+          assert.equal(notifications.length, 1);
+          assert.match(notifications[0].msg, /Auto-Cancellation Skipped/i);
+          assert.match(notifications[0].msg, /before quiet hours/i);
+        } finally {
+          groupsConfig.getQuietHours = origGetQh;
+          scvcc.cancelCourtReservation = origCancel;
+          courtCommands.sendBookingNotifications = origNotify;
+        }
+      });
+
+      it('handles default 10 PM quiet hours, 11:15 AM wake-up boundary, and disabled quiet hours cleanly', () => {
+        const pMorning = new Date('2026-10-24T14:30:00.000Z').getTime(); // Sat 07:30 PDT
+        const cFri10am = new Date('2026-10-23T17:00:00.000Z').getTime(); // Fri 10:00 PDT
+
+        // 1) Under 22:00-07:00 quiet hours: Fri 10 AM -> 5..9 PM hourly + 9:55 PM final; Fri 6 PM -> single 9:55 PM sweep; Fri 7 PM -> skipped
+        const sched10am = computeCourtReleaseSchedule(
+          { createdAt: new Date(cFri10am).toISOString(), playAt: new Date(pMorning).toISOString(), remoteJid: 'group1@g.us' },
+          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.equal(sched10am.optionBApplied, true);
+        assert.deepEqual(sched10am.checkpoints.map((c) => c.milestone), ['5pm', '6pm', '7pm', '8pm', '9pm', 'before_quiet']);
+        const final10am = sched10am.checkpoints[sched10am.checkpoints.length - 1];
+        assert.equal(final10am.warningTime, new Date('2026-10-24T04:50:00.000Z').getTime()); // Fri 21:50 PDT
+        assert.equal(final10am.checkpointTime, new Date('2026-10-24T04:55:00.000Z').getTime()); // Fri 21:55 PDT
+
+        const sched6pm = computeCourtReleaseSchedule(
+          { createdAt: '2026-10-24T01:00:00.000Z', playAt: new Date(pMorning).toISOString(), remoteJid: 'group1@g.us' }, // Fri 18:00 PDT
+          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.equal(sched6pm.optionBApplied, true);
+        assert.deepEqual(sched6pm.checkpoints.map((c) => c.milestone), ['before_quiet']);
+        assert.equal(sched6pm.checkpoints[0].checkpointTime, new Date('2026-10-24T04:55:00.000Z').getTime());
+
+        const schedLate = computeCourtReleaseSchedule(
+          { createdAt: '2026-10-24T05:30:00.000Z', playAt: new Date(pMorning).toISOString(), remoteJid: 'group1@g.us' }, // Fri 22:30 PDT
+          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
+        );
+        assert.equal(schedLate.withinCutoffAtCreation, true);
+        assert.equal(schedLate.reason, 'too_close_to_quiet_hours');
+        assert.equal(schedLate.checkpoints.length, 0);
+
+        // 2) 11:15 AM PDT match: latestSafe = 07:00 PDT (warn 06:55 PDT), hardCutoff = 07:15 PDT.
         // Deferring to 07:05 PDT (warn 07:00 PDT) still preserves 10m margin before 07:15 PDT hard cutoff.
         const c1115 = new Date('2026-10-23T17:00:00.000Z').getTime();
         const p1115 = new Date('2026-10-24T18:15:00.000Z').getTime(); // Sat 11:15 PDT
@@ -2803,21 +2991,9 @@ describe('pollCommands', () => {
         assert.equal(lastCp.warningTime, new Date('2026-10-24T14:00:00.000Z').getTime()); // 07:00 PDT
         assert.equal(lastCp.checkpointTime, new Date('2026-10-24T14:05:00.000Z').getTime()); // 07:05 PDT
 
-        // 2) Poll created during quiet hours (Fri 22:30 PDT -> Sat 07:30 PDT): falls back to 03:15 PDT before SCVCC lock
-        const cLate = new Date('2026-10-24T05:30:00.000Z').getTime(); // Fri 22:30 PDT
-        const pMorning = new Date('2026-10-24T14:30:00.000Z').getTime(); // Sat 07:30 PDT
-        const schedLate = computeCourtReleaseSchedule(
-          { createdAt: new Date(cLate).toISOString(), playAt: new Date(pMorning).toISOString(), remoteJid: 'group1@g.us' },
-          { quietHours: quietDefault, cutoffMinutes: 240, safetyBufferMinutes: 15 }
-        );
-        assert.equal(schedLate.optionBApplied, false);
-        assert.equal(schedLate.checkpoints.length, 1);
-        assert.equal(schedLate.checkpoints[0].checkpointTime, new Date('2026-10-24T10:15:00.000Z').getTime()); // Sat 03:15 PDT
-
         // 3) Quiet hours disabled: Sat 07:30 PDT match created Fri 10:00 PDT uses Sat 03:15 PDT (no Option B pull-back)
-        const cFri = new Date('2026-10-23T17:00:00.000Z').getTime();
         const schedNoQuiet = computeCourtReleaseSchedule(
-          { createdAt: new Date(cFri).toISOString(), playAt: new Date(pMorning).toISOString(), remoteJid: 'group_off@g.us' },
+          { createdAt: new Date(cFri10am).toISOString(), playAt: new Date(pMorning).toISOString(), remoteJid: 'group_off@g.us' },
           { quietHours: quietOff, cutoffMinutes: 240, safetyBufferMinutes: 15 }
         );
         assert.equal(schedNoQuiet.optionBApplied, false);
