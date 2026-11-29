@@ -1101,14 +1101,10 @@ describe('recurringPolls', () => {
         assert.ok(storedPoll);
 
         const pollName = storedPoll.name;
-        // Verify Court 2 and Court 3 are mentioned as earlier (without time)
-        assert.ok(pollName.includes('Court 2 - Booked'), 'Expected "Court 2 - Booked" in poll title: ' + pollName);
-        assert.ok(pollName.includes('Court 3 - Booked'), 'Expected "Court 3 - Booked" in poll title: ' + pollName);
+        // Verify Court 2, Court 3 (without time) and Court 6 (7pm) are grouped under ✅
+        assert.ok(pollName.includes('✅ Court 2, Court 3, Court 6 (7pm)'), 'Expected "✅ Court 2, Court 3, Court 6 (7pm)" in poll title: ' + pollName);
         assert.ok(!pollName.includes('Court 2 (6:30pm)'), 'Court 2 should not have time: ' + pollName);
         assert.ok(!pollName.includes('Court 3 (6:30pm)'), 'Court 3 should not have time: ' + pollName);
-
-        // Verify Court 6 mentions the time (7pm) since it differs from 6:30pm
-        assert.ok(pollName.includes('Court 6 (7pm) - Booked'), 'Expected "Court 6 (7pm) - Booked" in poll title: ' + pollName);
 
         // Verify reading back prebooked courts from stored poll name works seamlessly
         const readBackCourts = await pollCommands.getPrebookedCourtsForPoll({ name: pollName });
@@ -1154,9 +1150,7 @@ describe('recurringPolls', () => {
         assert.equal(autoRes.err, null);
         const autoPoll = autoPolls.get('poll_auto_lookaround_test');
         assert.ok(autoPoll);
-        assert.ok(autoPoll.name.includes('Court 2 - Booked'));
-        assert.ok(autoPoll.name.includes('Court 3 - Booked'));
-        assert.ok(autoPoll.name.includes('Court 6 (7pm) - Booked'));
+        assert.ok(autoPoll.name.includes('✅ Court 2, Court 3, Court 6 (7pm)'));
       } finally {
         scvcc.checkCourtAvailability = originalCheckAvail;
         scvcc.getCourtBookings = originalGetBookings;

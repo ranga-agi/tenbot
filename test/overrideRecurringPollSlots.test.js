@@ -1238,8 +1238,7 @@ describe('overrideRecurringPollSlots', () => {
           assert.ok(sentPoll);
           // Court 3 must NOT be mentioned in title as available
           assert.doesNotMatch(sentPoll.name, /Court 3/);
-          assert.match(sentPoll.name, /Court 2 - Available/);
-          assert.match(sentPoll.name, /Court 1 - Available/);
+          assert.match(sentPoll.name, /🟢 Court 2, Court 1/);
 
           // Only 2 courts (Court 2 & Court 1) -> 8 slots
           assert.equal(sentPoll.values.length, 8);

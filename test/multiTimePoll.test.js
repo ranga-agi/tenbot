@@ -302,6 +302,7 @@ describe('Multi-Time Poll Feature', () => {
         assert.equal(res.err, null);
         const state = activePolls.get('multi_poll_courts');
         assert.ok(state);
+        assert.ok(state.name.includes('✅ Court 2 (8 AM), Court 3 (9:30 AM)'), `Expected grouped booked courts in multi-time poll title: ${state.name}`);
         assert.equal(state.timeSlots[0].preseededPlayers.length, 1);
         assert.ok(state.timeSlots[0].preseededPlayers[0].defaultPlayer.toLowerCase().includes('conrad'));
         assert.equal(state.timeSlots[1].preseededPlayers.length, 1);
@@ -317,6 +318,97 @@ describe('Multi-Time Poll Feature', () => {
         scvcc.checkCourtAvailability = origCheckAvail;
         scvcc.getCourtBookings = origGetBookings;
         groupsConfig.isCourtBookingEnabled = origIsBookingEnabled;
+      }
+    });
+
+    it('groups booked, available, tentative courts and closed slots by icon in multi-time poll titles', async () => {
+      const origCheckAvail = scvcc.checkCourtAvailability;
+      const origGetBookings = scvcc.getCourtBookings;
+      const origIsBookingEnabled = groupsConfig.isCourtBookingEnabled;
+      const origGetGroupConfig = groupsConfig.getGroupConfig;
+      try {
+        groupsConfig.isCourtBookingEnabled = () => true;
+        groupsConfig.getGroupConfig = () => ({
+          courtBookingEnabled: true,
+          tentativeBookingTitles: ['Clinic'],
+          clubClosedTitles: ['Club Closed']
+        });
+        scvcc.checkCourtAvailability = async ({ time }) => {
+          const lower = time.toLowerCase();
+          if (lower.includes('4pm')) {
+            return { clubClosed: true, clubClosedTitle: 'Club Closed - Maintenance', slots: [{ courts: [] }] };
+          }
+          if (lower.includes('8am')) {
+            return {
+              slots: [{
+                courts: [
+                  { court: 'Court 2', status: 'prebooked', prebookedBy: 'Conrad Rodricks', prebookedFullName: 'Conrad Rodricks', durationMins: 90 },
+                  { court: 'Court 1', status: 'available', availableMinutes: 90 }
+                ]
+              }]
+            };
+          }
+          return {
+            slots: [{
+              courts: [
+                { court: 'Court 3', status: 'available', availableMinutes: 90 },
+                { court: 'Court 5', status: 'tentative', tentativeTitle: 'Tennis Clinic', durationMins: 90 }
+              ]
+            }]
+          };
+        };
+        scvcc.getCourtBookings = async () => ({ bookings: [] });
+
+        const activePolls = new Map();
+        const context = {
+          activePolls,
+          messageStore: new Map(),
+          latestPollIdByChat: new Map(),
+          persistPolls: () => {}
+        };
+        const mockSock = {
+          sendMessage: async (jid) => ({ key: { remoteJid: jid, id: 'multi_poll_icons', fromMe: true }, message: {} })
+        };
+
+        const res = await createMatchPoll(
+          mockSock,
+          '120363403838804497@g.us',
+          8,
+          'Saturday 8am, 9:30am, 4pm',
+          'Saturday',
+          null,
+          'Pramod',
+          '11111@s.whatsapp.net',
+          false,
+          null,
+          false,
+          true,
+          false,
+          true,
+          false,
+          false,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          context,
+          {}
+        );
+
+        assert.equal(res.err, null);
+        const state = activePolls.get('multi_poll_icons');
+        assert.ok(state.name.includes('✅ Court 2 (8 AM)'));
+        assert.ok(state.name.includes('🟢 Court 1 (8 AM), Court 3 (9:30 AM)'));
+        assert.ok(state.name.includes('⏳ Court 5 (9:30 AM)'));
+        assert.ok(state.name.includes('🚫 Club Closed: 4 PM (Maintenance)'));
+      } finally {
+        scvcc.checkCourtAvailability = origCheckAvail;
+        scvcc.getCourtBookings = origGetBookings;
+        groupsConfig.isCourtBookingEnabled = origIsBookingEnabled;
+        groupsConfig.getGroupConfig = origGetGroupConfig;
       }
     });
   });

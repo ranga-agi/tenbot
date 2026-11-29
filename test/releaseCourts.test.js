@@ -146,6 +146,63 @@ describe('Release Courts for Poll', () => {
       assert.ok(persisted);
     });
 
+    it('should update grouped icon poll title lines on partial release, keep-size release, and re-booking', async () => {
+      const activePolls = new Map();
+      const pollId = 'poll_rel_icon_1';
+      const pollState = {
+        name: '🎾 Monday 7pm (12 spots)\n\n✅ Court 1, Court 2, Court 3\n🟢 Court 5\n',
+        when: 'Monday 7pm',
+        queryTime: '7pm',
+        playAt: new Date(Date.now() + 86400000).toISOString(),
+        size: 12,
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [
+          { court: 'Court 1', reservationId: '101' },
+          { court: 'Court 2', reservationId: '102' },
+          { court: 'Court 3', reservationId: '103' }
+        ]
+      };
+      activePolls.set(pollId, pollState);
+      const context = {
+        activePolls,
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, pollId]]),
+        persistPolls: () => {}
+      };
+
+      await handleReleasePollCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!releasecourt 1 --keep-size', context);
+      assert.equal(pollState.name, '🎾 Monday 7pm (12 spots)\n\n✅ Court 1, Court 2\n🟢 Court 5\n🔓 Court 3\n');
+
+      // Re-booking Court 3 via handleBookPollCourts moves it back from 🔓 to ✅
+      const origBookCourt = scvcc.bookCourt;
+      const origAvail = scvcc.checkCourtAvailability;
+      const origGetBookings = scvcc.getCourtBookings;
+      scvcc.checkCourtAvailability = async () => ({ slots: [{ courts: [{ court: 'Court 3', status: 'available', availableMinutes: 90 }] }] });
+      scvcc.getCourtBookings = async () => ({ bookings: [] });
+      scvcc.bookCourt = async () => ({
+        success: true,
+        court: 'Court 3',
+        time: '7:00 PM',
+        players: ['Admin'],
+        reservationId: '104',
+        duration: '90 Minutes'
+      });
+      try {
+        await pollCommands.handleBookPollCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', `!bookcourt ${pollId} Court 3`, context);
+      } finally {
+        scvcc.bookCourt = origBookCourt;
+        scvcc.checkCourtAvailability = origAvail;
+        scvcc.getCourtBookings = origGetBookings;
+      }
+      assert.equal(pollState.name, '🎾 Monday 7pm (12 spots)\n\n✅ Court 1, Court 2, Court 3\n🟢 Court 5\n');
+
+      // Release all with --keep-size drops ✅ line leaving 🟢 and 🔓
+      await handleReleasePollCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!releasecourt all --keep-size', context);
+      assert.equal(pollState.name, '🎾 Monday 7pm (12 spots)\n\n🟢 Court 5\n🔓 Court 1, Court 2, Court 3\n');
+    });
+
     it('should release all courts, stop poll, delete from WhatsApp, and notify group', async () => {
       const activePolls = new Map();
       const pollId = 'poll_rel_all';

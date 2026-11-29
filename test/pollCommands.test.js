@@ -3935,7 +3935,7 @@ describe('pollCommands', () => {
         // Only Courts 2 & 3 (8 capacity), Court 5 must NOT be included because it only has 30m available!
         assert.equal(storedPoll.size, 8, 'Poll size must be 8 slots, Court 5 with 30m must NOT expand to 12 slots');
         assert.equal(storedPoll.options.length, 8, 'Options count must be 8');
-        assert.equal(sentPoll.poll.name.includes('Court 5 - Available'), false, 'Poll title must NOT say Court 5 is available');
+        assert.equal(sentPoll.poll.name.includes('Court 5'), false, 'Poll title must NOT say Court 5 is available');
         assert.ok(!storedPoll.unbookedCourts || storedPoll.unbookedCourts.length === 0, 'unbookedCourts must NOT include Court 5');
       } finally {
         scvcc.checkCourtAvailability = origCheck;
@@ -4014,7 +4014,7 @@ describe('pollCommands', () => {
         const storedPoll = activePolls.get('poll_override_test');
         assert.ok(storedPoll);
         assert.equal(storedPoll.size, 12, 'Poll size must be 12 slots when Court 5 has 90m unblocked');
-        assert.equal(sentPoll.poll.name.includes('Court 5 - Available'), true, 'Poll title should say Court 5 is available');
+        assert.equal(sentPoll.poll.name.includes('🟢 Court 5'), true, 'Poll title should say Court 5 is available');
         assert.equal(storedPoll.unbookedCourts.length, 1);
         assert.equal(storedPoll.unbookedCourts[0].court, 'Court 5');
       } finally {
@@ -5359,10 +5359,10 @@ describe('pollCommands', () => {
   });
   describe("tentative courts support", () => {
     it("should format tentative court title line correctly", () => {
-      assert.equal(formatCourtTentativeTitleLine("Court 3", null, null), "Court 3 - Tentative");
-      assert.equal(formatCourtTentativeTitleLine("3", null, null), "Court 3 - Tentative");
-      assert.equal(formatCourtTentativeTitleLine("Court 3", "7:00pm", "6:30pm"), "Court 3 (7pm) - Tentative");
-      assert.equal(formatCourtTentativeTitleLine("Court 3", "6:30pm", "6:30pm"), "Court 3 - Tentative");
+      assert.equal(formatCourtTentativeTitleLine("Court 3", null, null), "⏳ Court 3");
+      assert.equal(formatCourtTentativeTitleLine("3", null, null), "⏳ Court 3");
+      assert.equal(formatCourtTentativeTitleLine("Court 3", "7:00pm", "6:30pm"), "⏳ Court 3 (7pm)");
+      assert.equal(formatCourtTentativeTitleLine("Court 3", "6:30pm", "6:30pm"), "⏳ Court 3");
     });
 
     it("should parse slot numbers ending with *", () => {
@@ -5490,14 +5490,14 @@ describe('pollCommands', () => {
 
         assert.ok(sentPoll, "Poll should be sent");
         // Title should have Booked > Available > Tentative order
-        assert.match(sentPoll.name, /Court 2 - Booked/);
-        assert.match(sentPoll.name, /Court 1 - Available/);
-        assert.match(sentPoll.name, /Court 3 - Tentative/);
+        assert.match(sentPoll.name, /✅ Court 2/);
+        assert.match(sentPoll.name, /🟢 Court 1/);
+        assert.match(sentPoll.name, /⏳ Court 3/);
 
         // Verify order in title: Court 2 (Booked) before Court 1 (Available) before Court 3 (Tentative)
-        const idxBooked = sentPoll.name.indexOf("Court 2 - Booked");
-        const idxAvail = sentPoll.name.indexOf("Court 1 - Available");
-        const idxTentative = sentPoll.name.indexOf("Court 3 - Tentative");
+        const idxBooked = sentPoll.name.indexOf("✅ Court 2");
+        const idxAvail = sentPoll.name.indexOf("🟢 Court 1");
+        const idxTentative = sentPoll.name.indexOf("⏳ Court 3");
         assert.ok(idxBooked < idxAvail, "Booked courts should come before Available courts in title");
         assert.ok(idxAvail < idxTentative, "Available courts should come before Tentative courts in title");
 
@@ -5603,7 +5603,7 @@ describe('pollCommands', () => {
         );
 
         assert.ok(sentPoll, "Poll should be created even though no free or prebooked courts exist");
-        assert.match(sentPoll.name, /Court 3 - Tentative/);
+        assert.match(sentPoll.name, /⏳ Court 3/);
         // All slots for tentative court get *
         assert.deepEqual(sentPoll.values, ["Player 1 ✱", "Player 2 ✱", "Player 3 ✱", "Player 4 ✱"]);
       } finally {
@@ -5932,9 +5932,8 @@ describe('pollCommands', () => {
         assert.equal(pollState.maxCourts, 3, 'Max courts in pollState should be 3');
         const courtsCount = (pollState.prebookedCourts?.length || 0) + (pollState.unbookedCourts?.length || 0) + (pollState.tentativeCourts?.length || 0);
         assert.equal(courtsCount, 3, 'Total courts count should be 3');
-        assert.match(sentPoll.name, /Court 2 - Booked/);
-        assert.match(sentPoll.name, /Court 3 - Booked/);
-        assert.match(sentPoll.name, /Court 1 - Available/);
+        assert.match(sentPoll.name, /✅ Court 2, Court 3/);
+        assert.match(sentPoll.name, /🟢 Court 1/);
       } finally {
         scvcc.checkCourtAvailability = origCheck;
         scvcc.getCourtBookings = origBookings;
@@ -6020,8 +6019,8 @@ describe('pollCommands', () => {
         assert.equal(pollState.maxCourts, 3, 'Max courts in pollState should be 3');
         const courtsCount = (pollState.prebookedCourts?.length || 0) + (pollState.unbookedCourts?.length || 0) + (pollState.tentativeCourts?.length || 0);
         assert.equal(courtsCount, 2, 'Total courts count should be 2');
-        assert.match(sentPoll.name, /Court 2 - Booked/);
-        assert.match(sentPoll.name, /Court 5 - Tentative/);
+        assert.match(sentPoll.name, /✅ Court 2/);
+        assert.match(sentPoll.name, /⏳ Court 5/);
       } finally {
         scvcc.checkCourtAvailability = origCheck;
         scvcc.getCourtBookings = origBookings;
@@ -6106,9 +6105,7 @@ describe('pollCommands', () => {
         const courtsCount = (pollState.prebookedCourts?.length || 0) + (pollState.unbookedCourts?.length || 0) + (pollState.tentativeCourts?.length || 0);
         assert.equal(courtsCount, 3, 'Total courts count should be 3');
         // Preferred courts: Court 2, 3, 1
-        assert.match(sentPoll.name, /Court 2 - Available/);
-        assert.match(sentPoll.name, /Court 3 - Available/);
-        assert.match(sentPoll.name, /Court 1 - Available/);
+        assert.match(sentPoll.name, /🟢 Court 1, Court 2, Court 3/);
         assert.doesNotMatch(sentPoll.name, /Court 5/);
         assert.doesNotMatch(sentPoll.name, /Court 6/);
       } finally {
@@ -7120,9 +7117,7 @@ describe('pollCommands', () => {
         const pollState = activePolls.get('poll_pref_test');
         assert.ok(pollState, 'Poll should be tracked');
         assert.deepEqual(pollState.bookingCourtPreference, ['5', '6', '1', '3']);
-        assert.match(sentPollTitle, /Court 5 - Available/);
-        assert.match(sentPollTitle, /Court 6 - Available/);
-        assert.match(sentPollTitle, /Court 1 - Available/);
+        assert.match(sentPollTitle, /🟢 Court 5, Court 6, Court 1/);
       } finally {
         scvcc.checkCourtAvailability = origCheck;
         scvcc.getCourtBookings = origBookings;
@@ -7767,7 +7762,7 @@ describe('pollCommands', () => {
       assert.equal(res.size, 4, "Poll size should scale down from 8 to 4");
       assert.equal(sentPoll.values.length, 4, "Values should have 4 slots");
       assert.deepEqual(sentPoll.values, ["Player 1", "Player 2", "Player 3", "Player 4"]);
-      assert.match(sentPoll.name, /Court 2 - Booked/);
+      assert.match(sentPoll.name, /✅ Court 2/);
       assert.match(sentPoll.name, /4 slots \/ 4/);
     });
 

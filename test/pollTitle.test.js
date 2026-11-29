@@ -193,6 +193,61 @@ describe('Custom Poll Title Support', () => {
       );
     });
 
+    it('groups courts by status icon in preference order and transitions them cleanly', async () => {
+      const {
+        formatPollCourtStatusLines,
+        formatPollCourtStatusBlock,
+        updatePollNameCourtStatuses,
+        getPrebookedCourtsForPoll
+      } = pollCommands;
+
+      const lines = formatPollCourtStatusLines({
+        booked: [{ court: 'Court 2' }, { court: 'Court 3' }, { court: 'Court 1', time: '7:00pm' }, { court: 'court 2' }],
+        available: [{ court: 'Court 5' }, { court: '6' }],
+        tentative: [{ court: 'Court 4', time: '7:30pm' }],
+        clubClosed: [{ time: '8 PM', title: 'Club Closed - Maintenance' }],
+        baseTime: '6:30pm'
+      });
+      assert.deepEqual(lines, [
+        '✅ Court 2, Court 3, Court 1 (7pm)',
+        '🟢 Court 5, Court 6',
+        '⏳ Court 4 (7:30pm)',
+        '🚫 Club Closed: 8 PM (Maintenance)'
+      ]);
+
+      const block = formatPollCourtStatusBlock({
+        booked: ['Court 2', 'Court 3', 'Court 1']
+      });
+      assert.equal(block, '\n\n✅ Court 2, Court 3, Court 1\n');
+
+      let pollName = '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 2, Court 3\n🟢 Court 1, Court 5\n⏳ Court 4\n';
+      // Modify Court 2 -> Court 6 at 7pm
+      pollName = updatePollNameCourtStatuses(pollName, {
+        modify: { oldCourt: 'Court 2', newCourt: 'Court 6', newTime: '7:00 PM', baseTime: '6:30pm' }
+      });
+      assert.equal(pollName, '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 6 (7pm), Court 3\n🟢 Court 1, Court 5\n⏳ Court 4\n');
+
+      // Release Court 3 -> moves from ✅ to 🔓
+      pollName = updatePollNameCourtStatuses(pollName, { release: { court: 'Court 3' } });
+      assert.equal(pollName, '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 6 (7pm)\n🟢 Court 1, Court 5\n⏳ Court 4\n🔓 Court 3\n');
+
+      // Book Court 1 on-demand -> moves from 🟢 to ✅
+      pollName = updatePollNameCourtStatuses(pollName, { book: { court: 'Court 1', time: '6:30pm', baseTime: '6:30pm' } });
+      assert.equal(pollName, '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 6 (7pm), Court 1\n🟢 Court 5\n⏳ Court 4\n🔓 Court 3\n');
+
+      // Remove last available court Court 5 -> drops 🟢 line cleanly
+      pollName = updatePollNameCourtStatuses(pollName, { removeAvailable: { court: 'Court 5' } });
+      assert.equal(pollName, '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 6 (7pm), Court 1\n⏳ Court 4\n🔓 Court 3\n');
+
+      // Cancel Court 1 -> moves from ✅ to ❌
+      pollName = updatePollNameCourtStatuses(pollName, { cancel: { court: 'Court 1' } });
+      assert.equal(pollName, '🎾 Tomorrow 6:30pm (12 slots / 12)\n\n✅ Court 6 (7pm)\n⏳ Court 4\n🔓 Court 3\n❌ Court 1\n');
+
+      // Verify getPrebookedCourtsForPoll reads grouped ✅ line cleanly
+      const parsedPrebooked = await getPrebookedCourtsForPoll({ name: '🎾 Tomorrow 6:30pm\n\n✅ Court 2, Court 3, Court 6 (7pm)\n🟢 Court 1\n' });
+      assert.deepEqual(parsedPrebooked.map((c) => c.court), ['Court 2', 'Court 3', 'Court 6']);
+    });
+
     it('creates fixed-slot and opt-in polls with custom title on WhatsApp poll name and pollState', async () => {
       const sock = createMockSock('direct');
       const activePolls = new Map();
@@ -251,8 +306,8 @@ describe('Custom Poll Title Support', () => {
         const courtPollName = sock.sentMessages[2].msg.poll.name;
         assert.match(courtPollName, /^🎾 Friday Night Ladder\n\n/);
         assert.doesNotMatch(courtPollName, /Alice's poll|Tomorrow 7pm|slots \/ 4/);
-        assert.match(courtPollName, /Court 2.*Booked/);
-        assert.match(courtPollName, /Court 1.*Available/);
+        assert.match(courtPollName, /✅ Court 2/);
+        assert.match(courtPollName, /🟢 Court 1/);
       } finally {
         scvcc.checkCourtAvailability = origCheck;
         scvcc.getCourtBookings = origBookings;
@@ -553,7 +608,7 @@ describe('Custom Poll Title Support', () => {
         assert.match(simMsg, /🏷️ \*Title:\* Friday Night Lights/);
         assert.match(sock.sentMessages[0].msg.poll.name, /^🎾 \[Simulation\] Friday Night Lights\n\n/);
         assert.doesNotMatch(sock.sentMessages[0].msg.poll.name, /Today 7pm|Friday 7pm|Alice's poll/);
-        assert.match(sock.sentMessages[0].msg.poll.name, /Court 1 - Available/);
+        assert.match(sock.sentMessages[0].msg.poll.name, /🟢 Court 1/);
 
         // Scheduled posting on Friday 2026-11-20 at 08:00 AM San Jose time
         await recurringPollsModule.checkAndPostRecurringPolls({

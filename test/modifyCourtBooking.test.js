@@ -116,6 +116,43 @@ describe('modifyCourtBooking & Poll State Updates', () => {
       assert.ok(!pollState.name.includes('Court 2 - Booked'), `Old court should not be Booked: ${pollState.name}`);
     });
 
+    it('should update grouped icon poll titles on modify and cancel cleanly', () => {
+      const pollState = {
+        name: '🎾 Tuesday 6:30pm (12 slots / 12)\n\n✅ Court 2, Court 3\n🟢 Court 1\n',
+        when: 'Tuesday 6:30pm',
+        queryTime: '6:30pm',
+        court: 'Court 2',
+        advanceBookedCourts: [
+          { court: 'Court 2', players: ['Pramod Immaneni'], date: '11/4/2026', time: '6:30 PM', reservationId: '194617' },
+          { court: 'Court 3', players: ['Conrad Rodricks'], date: '11/4/2026', time: '6:30 PM', reservationId: '194618' }
+        ],
+        prebookedCourts: [
+          { court: 'Court 2', player: 'Pramod', time: '6:30 PM', bookingType: 'auto' },
+          { court: 'Court 3', player: 'Conrad', time: '6:30 PM', bookingType: 'auto' }
+        ],
+        autoBookedCourts: [
+          { court: 'Court 2', players: ['Pramod Immaneni'], time: '6:30 PM' },
+          { court: 'Court 3', players: ['Conrad Rodricks'], time: '6:30 PM' }
+        ]
+      };
+      const context = { activePolls: new Map([['poll_icon_mod', pollState]]), recurringPolls: new Map(), persistPolls: () => {} };
+
+      courtCommands.updatePollStateForModifiedBooking(context, {
+        reservationId: '194617',
+        oldCourt: 'Court 2',
+        newCourt: 'Court 5',
+        newTime: '7:00 PM',
+        newDate: '11/4/2026'
+      });
+      assert.equal(pollState.name, '🎾 Tuesday 6:30pm (12 slots / 12)\n\n✅ Court 5 (7pm), Court 3\n🟢 Court 1\n');
+
+      courtCommands.removePollStateForCancelledBooking(context, {
+        reservationId: '194618',
+        court: 'Court 3'
+      });
+      assert.equal(pollState.name, '🎾 Tuesday 6:30pm (12 slots / 12)\n\n✅ Court 5 (7pm)\n🟢 Court 1\n❌ Court 3\n');
+    });
+
     it('should update recurringPolls advanceBookings', () => {
       const sched = {
         id: 'rec_test',
