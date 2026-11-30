@@ -32,6 +32,7 @@ const {
 const {
   formatLeaderboard,
   publishMonthlyLeaderboards,
+  formatMonthlyWinnersSummary,
   handleScoreCommand,
   handleListScores,
   handleDeleteScore,
@@ -1005,19 +1006,161 @@ describe('stats', () => {
           assert.equal(res1.length, 2);
           assert.deepEqual(res1.map((r) => r.chatId), [GROUP_ID, NO_NOTIF_GROUP]);
           assert.ok(res1.every((r) => r.monthKey === '2026-11'));
-          assert.equal(sent.length, 2);
-          assert.deepEqual(sent.map((m) => m.jid), [GROUP_ID, NO_NOTIF_GROUP]);
+          assert.ok(res1.every((r) => r.winnersPublished === true));
+          assert.equal(sent.length, 4);
+          assert.deepEqual(sent.map((m) => m.jid), [GROUP_ID, GROUP_ID, NO_NOTIF_GROUP, NO_NOTIF_GROUP]);
           assert.match(sent[0].text, /Final Monthly Leaderboard — November 2026/);
           assert.match(sent[0].text, /November 2026/);
           assert.match(sent[0].text, /December 2026/);
           assert.match(sent[0].text, /NovWinner/);
           assert.match(sent[0].text, /NovLoser/);
-          assert.match(sent[1].text, /OtherWinner/);
+          assert.match(sent[1].text, /November 2026 — Top 2 Winners & Performance Insights/);
+          assert.match(sent[1].text, /🥇 \*1st Place — Champion: NovWinner\*/);
+          assert.match(sent[1].text, /🥈 \*2nd Place — Runner-Up: NovLoser\*/);
+          assert.match(sent[2].text, /Final Monthly Leaderboard — November 2026/);
+          assert.match(sent[2].text, /OtherWinner/);
+          assert.match(sent[3].text, /OtherWinner/);
 
           // 3. Running again in the same new month must NOT resend
           const res2 = await publishMonthlyLeaderboards(mockSock, { now: new Date('2026-12-02T16:00:00Z') });
           assert.equal(res2.length, 0);
+          assert.equal(sent.length, 4);
+        } finally {
+          groupsConfig.loadRawConfig = origLoad;
+          groupsConfig.getGroupConfig = origGetCfg;
+          groupsConfig.isInQuietHours = origQuiet;
+        }
+      });
+
+      it('should send a second message declaring Top 3 winners with performance summaries and insights', async () => {
+        const GROUP_ID = '120363403838804497@g.us';
+        if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+          fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+        }
+
+        fs.writeFileSync(STATS_FILE, JSON.stringify({
+          availability: [],
+          matches: [
+            {
+              id: 'm_1',
+              winner: 'Alice & Bob',
+              loser: 'Charlie & Dave',
+              winners: ['Alice', 'Bob'],
+              losers: ['Charlie', 'Dave'],
+              score: '6-0 6-4',
+              sets: [[6, 0], [6, 4]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'Alice', delta: 0.04 },
+                { name: 'Bob', delta: 0.04 },
+                { name: 'Charlie', delta: -0.04 },
+                { name: 'Dave', delta: -0.04 }
+              ],
+              chatId: GROUP_ID,
+              date: '2026-11-10T18:00:00Z'
+            },
+            {
+              id: 'm_2',
+              winner: 'Alice & Bob',
+              loser: 'Charlie & Eve',
+              winners: ['Alice', 'Bob'],
+              losers: ['Charlie', 'Eve'],
+              score: '6-2 7-6',
+              sets: [[6, 2], [7, 6]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'Alice', delta: 0.03 },
+                { name: 'Bob', delta: 0.03 },
+                { name: 'Charlie', delta: -0.03 },
+                { name: 'Eve', delta: -0.03 }
+              ],
+              chatId: GROUP_ID,
+              date: '2026-11-20T18:00:00Z'
+            },
+            {
+              id: 'm_3',
+              winner: 'Charlie',
+              loser: 'Dave',
+              winners: ['Charlie'],
+              losers: ['Dave'],
+              score: '6-1 6-2',
+              sets: [[6, 1], [6, 2]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'Charlie', delta: 0.05 },
+                { name: 'Dave', delta: -0.05 }
+              ],
+              chatId: GROUP_ID,
+              date: '2026-11-25T18:00:00Z'
+            },
+            {
+              id: 'm_4',
+              winner: 'Alice',
+              loser: 'Eve',
+              winners: ['Alice'],
+              losers: ['Eve'],
+              score: '6-2 6-3',
+              sets: [[6, 2], [6, 3]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'Alice', delta: 0.02 },
+                { name: 'Eve', delta: -0.02 }
+              ],
+              chatId: GROUP_ID,
+              date: '2026-11-27T18:00:00Z'
+            }
+          ]
+        }));
+
+        const sent = [];
+        const mockSock = {
+          sendMessage: async (jid, content) => {
+            sent.push({ jid, text: content?.text || '' });
+            return { key: { id: `msg_${sent.length}` } };
+          }
+        };
+
+        const origLoad = groupsConfig.loadRawConfig;
+        const origGetCfg = groupsConfig.getGroupConfig;
+        const origQuiet = groupsConfig.isInQuietHours;
+
+        groupsConfig.loadRawConfig = () => ({
+          groups: {
+            [GROUP_ID]: { name: 'Top3-Test-Group' }
+          }
+        });
+        groupsConfig.getGroupConfig = () => ({ name: 'Top3-Test-Group' });
+        groupsConfig.isInQuietHours = () => false;
+
+        try {
+          const res = await publishMonthlyLeaderboards(mockSock, { now: new Date('2026-12-01T16:00:00Z') });
+          assert.equal(res.length, 1);
+          assert.equal(res[0].winnersPublished, true);
           assert.equal(sent.length, 2);
+
+          // First message: Final Monthly Leaderboard
+          assert.match(sent[0].text, /Final Monthly Leaderboard — November 2026/);
+          assert.match(sent[0].text, /🏆 \*Leaderboard \(November 2026\)\*/);
+
+          // Second message: Top 3 Winners & Performance Insights
+          const winnersMsg = sent[1].text;
+          assert.match(winnersMsg, /November 2026 — Top 3 Winners & Performance Insights/);
+          assert.match(winnersMsg, /Congratulations to our \*Top 3\* winners for \*November 2026\*!/);
+          assert.match(winnersMsg, /🥇 \*1st Place — Champion: Alice\*/);
+          assert.match(winnersMsg, /🥈 \*2nd Place — Runner-Up: Bob\*/);
+          assert.match(winnersMsg, /🥉 \*3rd Place: Charlie\*/);
+          assert.doesNotMatch(winnersMsg, /\b4\.|Dave|Eve\b/);
+          assert.match(winnersMsg, /Took #1 by \+\d+\.\d{2} avg ahead of #2 \(Bob\)/);
+          assert.match(winnersMsg, /Unbeaten month: Swept all 6 sets/);
+          assert.match(winnersMsg, /bagel \(6-0\)/);
+          assert.match(winnersMsg, /Monthly rating move: ▲ \+0\.09/);
+          assert.match(winnersMsg, /Top doubles pairing: 4–0 in sets with Alice/);
+          assert.match(winnersMsg, /November 2026 Recap:\* 4 matches • 8 sets • 5 ranked players/);
+          assert.match(winnersMsg, /December 2026/);
+
+          // Direct formatter returns same structure
+          const direct = formatMonthlyWinnersSummary(GROUP_ID, { year: 2026, month: 10, nextMonthLabel: 'December 2026', skipPrune: true });
+          assert.equal(direct, winnersMsg);
         } finally {
           groupsConfig.loadRawConfig = origLoad;
           groupsConfig.getGroupConfig = origGetCfg;
