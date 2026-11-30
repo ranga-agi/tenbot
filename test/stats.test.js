@@ -21,18 +21,20 @@ const {
   parseDateQuery,
   formatScoresList,
   splitPlayers,
-  STATS_FILE,
-  SCORES_FILE,
-  AVAILABILITY_FILE,
   AVAILABILITY_DIR,
   SCORES_DIR,
   LEADERBOARD_NOTIFICATIONS_FILE,
-  getPreviousMonthInfo
+  getPreviousMonthInfo,
+  markLeaderboardMonthPublished,
+  saveGroupScores,
+  saveGroupAvailability
 } = require('../lib/stats');
 const {
   formatLeaderboard,
+  buildMonthlyPerformanceAnalytics,
   publishMonthlyLeaderboards,
   formatMonthlyWinnersSummary,
+  applyScoreReport,
   handleScoreCommand,
   handleListScores,
   handleDeleteScore,
@@ -44,17 +46,76 @@ const groupsConfig = require('../lib/groupsConfig');
 const { DATA_DIR } = require('../lib/paths');
 
 describe('stats', () => {
-  let originalStats = null;
+  let originalNotifications = null;
+  let notificationsExisted = false;
+  let originalScoresFiles = new Map();
+  let originalAvailFiles = new Map();
+
+  function resetStatsStore({ availability = [], matches = [] } = {}) {
+    for (const dir of [SCORES_DIR, AVAILABILITY_DIR]) {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      for (const f of fs.readdirSync(dir).filter((name) => name.endsWith('.json'))) {
+        try { fs.unlinkSync(path.join(dir, f)); } catch (_) {}
+      }
+    }
+    const byGroupMatches = new Map();
+    for (const m of matches) {
+      const key = (m && m.chatId) || null;
+      if (!byGroupMatches.has(key)) byGroupMatches.set(key, []);
+      byGroupMatches.get(key).push(m);
+    }
+    for (const [cid, list] of byGroupMatches.entries()) {
+      saveGroupScores(cid, list);
+    }
+    const byGroupAvail = new Map();
+    for (const a of availability) {
+      const key = (a && a.chatId) || null;
+      if (!byGroupAvail.has(key)) byGroupAvail.set(key, []);
+      byGroupAvail.get(key).push(a);
+    }
+    for (const [cid, list] of byGroupAvail.entries()) {
+      saveGroupAvailability(cid, list);
+    }
+  }
 
   before(() => {
-    if (fs.existsSync(STATS_FILE)) {
-      originalStats = fs.readFileSync(STATS_FILE, 'utf-8');
+    if (fs.existsSync(SCORES_DIR)) {
+      for (const f of fs.readdirSync(SCORES_DIR).filter((name) => name.endsWith('.json'))) {
+        originalScoresFiles.set(f, fs.readFileSync(path.join(SCORES_DIR, f), 'utf-8'));
+      }
+    }
+    if (fs.existsSync(AVAILABILITY_DIR)) {
+      for (const f of fs.readdirSync(AVAILABILITY_DIR).filter((name) => name.endsWith('.json'))) {
+        originalAvailFiles.set(f, fs.readFileSync(path.join(AVAILABILITY_DIR, f), 'utf-8'));
+      }
+    }
+    if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+      notificationsExisted = true;
+      originalNotifications = fs.readFileSync(LEADERBOARD_NOTIFICATIONS_FILE, 'utf-8');
     }
   });
 
   after(() => {
-    if (originalStats !== null) {
-      fs.writeFileSync(STATS_FILE, originalStats);
+    if (fs.existsSync(SCORES_DIR)) {
+      for (const f of fs.readdirSync(SCORES_DIR).filter((name) => name.endsWith('.json'))) {
+        try { fs.unlinkSync(path.join(SCORES_DIR, f)); } catch (_) {}
+      }
+      for (const [f, content] of originalScoresFiles.entries()) {
+        fs.writeFileSync(path.join(SCORES_DIR, f), content);
+      }
+    }
+    if (fs.existsSync(AVAILABILITY_DIR)) {
+      for (const f of fs.readdirSync(AVAILABILITY_DIR).filter((name) => name.endsWith('.json'))) {
+        try { fs.unlinkSync(path.join(AVAILABILITY_DIR, f)); } catch (_) {}
+      }
+      for (const [f, content] of originalAvailFiles.entries()) {
+        fs.writeFileSync(path.join(AVAILABILITY_DIR, f), content);
+      }
+    }
+    if (notificationsExisted) {
+      fs.writeFileSync(LEADERBOARD_NOTIFICATIONS_FILE, originalNotifications);
+    } else if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+      try { fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE); } catch (_) {}
     }
   });
 
@@ -95,7 +156,7 @@ describe('stats', () => {
 
   describe('match results & individual leaderboard', () => {
     it('should record singles matches and calculate individual leaderboard', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       recordMatch('TestWinner', 'TestLoser', '6-4 6-2');
 
@@ -123,7 +184,7 @@ describe('stats', () => {
     });
 
     it('should credit individual players in doubles matches', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       // Doubles match with string pairing
       recordMatch('Alice & Bob', 'Charlie & Dave', '6-4');
@@ -153,7 +214,7 @@ describe('stats', () => {
     });
 
     it('should aggregate records across multiple matches with rotating partners', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       // Match 1: Alice & Bob beat Charlie & Dave
       recordMatch('Alice & Bob', 'Charlie & Dave', '6-4');
@@ -214,7 +275,7 @@ describe('stats', () => {
     });
 
     it('should format individual leaderboard cleanly with points and games', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       recordMatch('Alice & Bob', 'Charlie & Dave', '6-4');
 
@@ -228,7 +289,7 @@ describe('stats', () => {
     });
 
     it('should integrate individual stats through handleScoreCommand', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const res = handleScoreCommand('!score Roger & Rafa def Novak & Andy 6-4 6-2');
       assert.match(res, /Recorded: Roger & Rafa vs Novak & Andy/);
@@ -246,7 +307,7 @@ describe('stats', () => {
     });
 
     it('should record vs directly and count W-L on sets even when second side wins', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const res = handleScoreCommand('!score Novak & Andy vs Roger & Rafa 4-6 2-6');
       assert.match(res, /Recorded: Novak & Andy vs Roger & Rafa \(4-6 2-6\)\./);
@@ -269,7 +330,7 @@ describe('stats', () => {
     });
 
     it('should support 2-set split matches recorded as vs and count W-L per set', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const res = handleScoreCommand('!score Alice & Bob vs Charlie & Dave 6-4 3-6');
       assert.match(res, /Recorded: Alice & Bob vs Charlie & Dave \(6-4 3-6\)\./);
@@ -304,7 +365,7 @@ describe('stats', () => {
       assert.equal(evaluateSetWinner(3, 2), null);
       assert.equal(evaluateSetWinner(4, 4), null);
 
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
       handleScoreCommand('!score Alice vs Bob 4-2 3-2 4-4');
 
       const leaderboard = getLeaderboard();
@@ -337,7 +398,7 @@ describe('stats', () => {
           { id: 'm_legacy2', winner: 'Charlie', loser: 'Dave', score: '6-2', format: 'def', date: new Date().toISOString() }
         ]
       };
-      fs.writeFileSync(STATS_FILE, JSON.stringify(legacy));
+      resetStatsStore(legacy);
 
       const converted = migrateDefMatchesToVs();
       assert.equal(converted, 2);
@@ -351,8 +412,54 @@ describe('stats', () => {
     });
   });
 
-  describe('2-week retention and calendar month reset', () => {
-    it('should prune matches older than 14 days', () => {
+  describe('monthly-reset score retention and calendar month reset', () => {
+    it('should retain matches >14 days old within the month and keep prior month until monthly leaderboard resets', () => {
+      const GROUP_ID = '120363000000000999@g.us';
+      const groupScoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+      if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+        fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+      }
+
+      const matches = [
+        { id: 'm_oct31', chatId: GROUP_ID, winner: 'Alice', loser: 'Bob', score: '6-4', date: '2026-10-31T18:00:00Z' },
+        { id: 'm_nov01', chatId: GROUP_ID, winner: 'Alice', loser: 'Bob', score: '6-4', date: '2026-11-01T18:00:00Z' },
+        { id: 'm_nov15', chatId: GROUP_ID, winner: 'Alice', loser: 'Bob', score: '6-4', date: '2026-11-15T18:00:00Z' },
+        { id: 'm_nov28', chatId: GROUP_ID, winner: 'Alice', loser: 'Bob', score: '6-4', date: '2026-11-28T18:00:00Z' },
+        { id: 'm_dec01', chatId: GROUP_ID, winner: 'Alice', loser: 'Bob', score: '6-4', date: '2026-12-01T09:00:00Z' }
+      ];
+      resetStatsStore({ matches });
+
+      try {
+        // 1. On Nov 30 PT: Nov 1 (29d old) and Nov 15 (15d old) are still retained; Oct 31 (unpublished prev month) is kept too
+        const nov30 = new Date('2026-11-30T20:00:00Z').getTime();
+        const prunedNov = pruneExpiredMatches(null, nov30, GROUP_ID);
+        assert.equal(prunedNov, 0, 'Should not prune current-month matches older than 14 days');
+
+        // 2. On Dec 1 at 2:00 AM PT (before Nov leaderboard reset/publish):
+        //    Oct 31 is now >1 month behind and pruned, while all Nov matches remain preserved for publishing!
+        const dec1Quiet = new Date('2026-12-01T10:00:00Z').getTime();
+        const prunedBeforePublish = pruneExpiredMatches(null, dec1Quiet, GROUP_ID);
+        assert.equal(prunedBeforePublish, 1, 'Should prune only 2-month-old Oct match before Nov leaderboard resets');
+
+        let savedIds = JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id);
+        assert.deepEqual(savedIds, ['m_nov01', 'm_nov15', 'm_nov28', 'm_dec01']);
+
+        // 3. After Nov leaderboard is published/reset for December: all Nov matches are pruned, Dec 1 stays
+        markLeaderboardMonthPublished(GROUP_ID, '2026-11');
+        const dec1Morning = new Date('2026-12-01T16:00:00Z').getTime();
+        const prunedAfterPublish = pruneExpiredMatches(null, dec1Morning, GROUP_ID);
+        assert.equal(prunedAfterPublish, 3, 'Should prune Nov matches once Nov leaderboard has been published/reset');
+
+        savedIds = JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id);
+        assert.deepEqual(savedIds, ['m_dec01']);
+        assert.match(formatScoresList([]), /until the next monthly leaderboard reset/);
+      } finally {
+        if (fs.existsSync(groupScoreFile)) fs.unlinkSync(groupScoreFile);
+        resetStatsStore();
+      }
+    });
+
+    it('should still support explicit numeric maxAgeMs override when passed to pruneExpiredMatches', () => {
       const now = Date.now();
       const dayMs = 24 * 60 * 60 * 1000;
 
@@ -361,10 +468,10 @@ describe('stats', () => {
         { id: 'm_border', winner: 'Alice', loser: 'Bob', score: '6-4', date: new Date(now - 13 * dayMs).toISOString() },
         { id: 'm_expired', winner: 'Alice', loser: 'Bob', score: '6-4', date: new Date(now - 15 * dayMs).toISOString() }
       ];
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches }));
+      resetStatsStore({ matches });
 
-      const pruned = pruneExpiredMatches();
-      assert.equal(pruned, 1, 'Should prune 1 match older than 14 days');
+      const pruned = pruneExpiredMatches(14 * dayMs, now);
+      assert.equal(pruned, 1, 'Should prune 1 match older than explicit 14-day maxAgeMs');
 
       const recent = getRecentMatches(10);
       assert.equal(recent.length, 2);
@@ -374,6 +481,9 @@ describe('stats', () => {
     });
 
     it('should reset leaderboard at the start of a calendar month', () => {
+      if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+        fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+      }
       // Simulate today being Nov 2, 2026
       const now = new Date(2026, 10, 2, 12, 0, 0);
 
@@ -399,7 +509,7 @@ describe('stats', () => {
         date: new Date(2026, 9, 31, 14, 0, 0).toISOString()
       };
 
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [matchCurMonth, matchPrevMonth] }));
+      resetStatsStore({ matches: [matchCurMonth, matchPrevMonth] });
 
       // By default: current month only
       const monthlyLeaderboard = getLeaderboard(null, { now });
@@ -452,7 +562,7 @@ describe('stats', () => {
         date: new Date(now.getTime() - 5 * dayMs).toISOString()
       };
 
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [mToday, mYesterday, m5DaysAgo] }));
+      resetStatsStore({ matches: [mToday, mYesterday, m5DaysAgo] });
 
       // Query today
       const todayQuery = parseDateQuery('today', now);
@@ -480,7 +590,7 @@ describe('stats', () => {
     });
 
     it('should delete a score and revert rating changes', () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       // Record a match with known ratings
       ratings.setRating('PlayerOne', 3.50);
@@ -512,14 +622,14 @@ describe('stats', () => {
         assert.equal(r1Reverted, 3.50);
         assert.equal(r2Reverted, 3.50);
 
-        // Matches in stats.json should be empty
+        // Retained matches should be empty
         const remaining = getRecentMatches(5);
         assert.equal(remaining.length, 0);
       });
     });
 
     it('should edit an existing score and update ratings', async () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       ratings.setRating('PlayerA', 3.50);
       ratings.setRating('PlayerB', 3.50);
@@ -542,7 +652,7 @@ describe('stats', () => {
     });
 
     it('should edit an existing score using vs and preserve vs format', async () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
       handleScoreCommand('!score PlayerA def PlayerB 6-4 6-4');
 
       const mockSock = {
@@ -563,7 +673,7 @@ describe('stats', () => {
     });
 
     it('should reject unauthorized users from deleting or editing scores', async () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       recordMatch('Hero', 'Villain', '6-4');
 
@@ -586,7 +696,7 @@ describe('stats', () => {
 
   describe("separate storage files and group-based scoring", () => {
     it("should store availability and scores in per-group folder structure availability/<group>.json and scores/<group>.json", () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const GID_1 = "120363403838804497@g.us";
       const GID_2 = "120363402559062529@g.us";
@@ -633,20 +743,35 @@ describe('stats', () => {
       assert.equal(getAvailability(GID_2).length, 1);
     });
 
-    it("should store availability and scores in separate json files", () => {
-      clearAvailability();
+    it("should store availability and scores separately per group without legacy aggregate files", () => {
+      const legacyFiles = [
+        path.join(DATA_DIR, "stats.json"),
+        path.join(DATA_DIR, "scores.json"),
+        path.join(DATA_DIR, "availability.json")
+      ];
+      for (const f of legacyFiles) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      }
+
+      resetStatsStore();
       setAvailable("Eve", "Sunday 8am");
 
-      assert.equal(fs.existsSync(AVAILABILITY_FILE), true);
-      const availRaw = JSON.parse(fs.readFileSync(AVAILABILITY_FILE, "utf-8"));
+      const defaultAvailFile = path.join(AVAILABILITY_DIR, "default.json");
+      assert.equal(fs.existsSync(defaultAvailFile), true);
+      const availRaw = JSON.parse(fs.readFileSync(defaultAvailFile, "utf-8"));
       assert.equal(Array.isArray(availRaw), true);
       assert.equal(availRaw.some(a => a.player === "Eve"), true);
 
       recordMatch("Eve", "Frank", "6-2 6-3");
-      assert.equal(fs.existsSync(SCORES_FILE), true);
-      const scoresRaw = JSON.parse(fs.readFileSync(SCORES_FILE, "utf-8"));
+      const defaultScoresFile = path.join(SCORES_DIR, "default.json");
+      assert.equal(fs.existsSync(defaultScoresFile), true);
+      const scoresRaw = JSON.parse(fs.readFileSync(defaultScoresFile, "utf-8"));
       assert.equal(Array.isArray(scoresRaw), true);
       assert.equal(scoresRaw.some(m => m.winner === "Eve" && m.loser === "Frank"), true);
+
+      for (const f of legacyFiles) {
+        assert.equal(fs.existsSync(f), false, `Legacy aggregate file ${path.basename(f)} should not be created`);
+      }
     });
 
     it("should calculate symmetric set points and apply tiebreaker by fewer games lost when tied", () => {
@@ -658,7 +783,7 @@ describe('stats', () => {
       assert.deepEqual(scoreSetPoints(3, 2), { a: 0, b: 0, decided: false });
       assert.deepEqual(scoreSetPoints(4, 4), { a: 0, b: 0, decided: false });
 
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       // Both PlayerX and PlayerY earn 16 pts across 2 sets (game diff = 0), PlayerX lost fewer games (10 vs 12)
       recordMatch("PlayerX", "Opponent1", "6-4 4-6");
@@ -681,7 +806,7 @@ describe('stats', () => {
     });
 
     it("should rank fairly across uneven play volume using conservative smoothed average", () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       // Bob: 4-0 (54 pts, 4 sets -> (54+16)/8 = 8.75)
       recordMatch("Bob", "OppA", "6-2 6-3 6-4 6-1");
@@ -712,7 +837,7 @@ describe('stats', () => {
     });
 
     it("should isolate scores by group chatId", () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const GROUP_A = "120363000000000001@g.us";
       const GROUP_B = "120363000000000002@g.us";
@@ -731,7 +856,7 @@ describe('stats', () => {
     });
 
     it("should support handleScoreCommand with group parameter or targeting", () => {
-      fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+      resetStatsStore();
 
       const TARGET_GROUP = "120363000000000003@g.us";
       const res = handleScoreCommand("!score Serena def Venus 6-4 6-4", TARGET_GROUP);
@@ -771,7 +896,7 @@ describe('stats', () => {
       });
 
       it('should record multi-line batch scores with individual IDs and support individual edit/delete', async () => {
-        fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+        resetStatsStore();
 
         ratings.setRating('BatchP1', 3.50);
         ratings.setRating('BatchP2', 3.50);
@@ -817,7 +942,7 @@ describe('stats', () => {
       });
 
       it('should consolidate net rating updates when a player appears in multiple batch matches', () => {
-        fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+        resetStatsStore();
 
         ratings.setRating('NetAlice', 3.50);
         ratings.setRating('NetBob', 3.50);
@@ -835,7 +960,7 @@ describe('stats', () => {
       });
 
       it('should not record any match in stats when a multi-score batch has an error on entry #2', () => {
-        fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+        resetStatsStore();
 
         const res = handleScoreCommand('!score BatchOk1 vs BatchOk2 6-4; BadLineWithoutScore');
         assert.match(res, /Couldn't parse entry #2/);
@@ -844,7 +969,7 @@ describe('stats', () => {
       });
 
       it('should record multiple matches from free-form @tenbot chat messages and deduplicate repeats', () => {
-        fs.writeFileSync(STATS_FILE, JSON.stringify({ availability: [], matches: [] }));
+        resetStatsStore();
         const chatId = '120363000000000099@g.us';
         const activePolls = new Map([
           ['poll_1', { remoteJid: chatId, lastPlayers: ['FreeP1', 'FreeP2', 'FreeP3', 'FreeP4'] }]
@@ -912,7 +1037,7 @@ describe('stats', () => {
         if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
           fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
         }
-        fs.writeFileSync(STATS_FILE, JSON.stringify({
+        resetStatsStore({
           availability: [],
           matches: [
             {
@@ -964,7 +1089,7 @@ describe('stats', () => {
               date: '2026-12-01T15:00:00Z'
             }
           ]
-        }));
+        });
 
         const sent = [];
         const mockSock = {
@@ -1038,7 +1163,7 @@ describe('stats', () => {
           fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
         }
 
-        fs.writeFileSync(STATS_FILE, JSON.stringify({
+        resetStatsStore({
           availability: [],
           matches: [
             {
@@ -1110,7 +1235,7 @@ describe('stats', () => {
               date: '2026-11-27T18:00:00Z'
             }
           ]
-        }));
+        });
 
         const sent = [];
         const mockSock = {
@@ -1165,6 +1290,157 @@ describe('stats', () => {
           groupsConfig.loadRawConfig = origLoad;
           groupsConfig.getGroupConfig = origGetCfg;
           groupsConfig.isInQuietHours = origQuiet;
+        }
+      });
+    });
+
+    describe('configurable leaderboard scoring modes (raw, scaled, elo)', () => {
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      let originalRatings = null;
+
+      before(() => {
+        if (fs.existsSync(RATINGS_FILE)) {
+          originalRatings = fs.readFileSync(RATINGS_FILE, 'utf-8');
+        }
+      });
+
+      after(() => {
+        if (originalRatings !== null) {
+          fs.writeFileSync(RATINGS_FILE, originalRatings);
+        }
+      });
+
+      it('should calculate scoreSetPoints identically on balanced teams and adjust correctly for mismatches', () => {
+        for (const mode of ['raw', 'scaled', 'elo']) {
+          assert.deepEqual(scoreSetPoints(6, 0, { mode, ratingA: 7.0, ratingB: 7.0 }), { a: 16, b: 0, decided: true });
+          assert.deepEqual(scoreSetPoints(6, 4, { mode, ratingA: 7.0, ratingB: 7.0 }), { a: 12, b: 4, decided: true });
+        }
+
+        // Approach 2 ('scaled'): Strong 7.50 vs Weak 6.50 (factors 0.75 vs 1.25)
+        assert.deepEqual(scoreSetPoints(6, 0, { mode: 'scaled', ratingA: 7.5, ratingB: 6.5 }), { a: 12, b: 0, decided: true });
+        assert.deepEqual(scoreSetPoints(6, 2, { mode: 'scaled', ratingA: 7.5, ratingB: 6.5 }), { a: 10.5, b: 2.5, decided: true });
+        assert.deepEqual(scoreSetPoints(6, 4, { mode: 'scaled', ratingA: 7.5, ratingB: 6.5 }), { a: 9, b: 5, decided: true });
+
+        // Approach 2 ('scaled') keeps winner > loser even on 7-6 at max cap (0.70 vs 1.30)
+        assert.deepEqual(scoreSetPoints(7, 6, { mode: 'scaled', ratingA: 8.5, ratingB: 6.0 }), { a: 7.7, b: 6.5, decided: true });
+
+        // Approach 2 ('scaled') upset: 6.50 beats 7.50 (1.25 vs 0.75) -> 6-4 gives 15 vs 3, 6-0 capped at 16 vs 0
+        assert.deepEqual(scoreSetPoints(6, 4, { mode: 'scaled', ratingA: 6.5, ratingB: 7.5 }), { a: 15, b: 3, decided: true });
+        assert.deepEqual(scoreSetPoints(6, 0, { mode: 'scaled', ratingA: 6.5, ratingB: 7.5 }), { a: 16, b: 0, decided: true });
+
+        // Approach 1 ('elo'): Strong 7.50 vs Weak 6.50
+        assert.deepEqual(scoreSetPoints(6, 0, { mode: 'elo', ratingA: 7.5, ratingB: 6.5 }), { a: 10.84, b: 5.16, decided: true });
+        assert.deepEqual(scoreSetPoints(6, 2, { mode: 'elo', ratingA: 7.5, ratingB: 6.5 }), { a: 8.84, b: 7.16, decided: true });
+        assert.deepEqual(scoreSetPoints(6, 4, { mode: 'elo', ratingA: 7.5, ratingB: 6.5 }), { a: 6.84, b: 9.16, decided: true });
+
+        // Approach 1 ('elo') upset: 6.50 beats 7.50 6-4 -> clamped to [0, 16]
+        assert.deepEqual(scoreSetPoints(6, 4, { mode: 'elo', ratingA: 6.5, ratingB: 7.5 }), { a: 16, b: 0, decided: true });
+      });
+
+      it('should apply configured group scoring mode to newly recorded matches and retroactively to existing month matches via delta reconstruction', () => {
+        const GROUP_ID = '120363000000000123@g.us';
+        const origGetCfg = groupsConfig.getGroupConfig;
+        const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+        const now = new Date();
+        const sjNow = require('../lib/stats').getSanJoseParts(now);
+        const d1 = new Date(Date.UTC(sjNow.year, sjNow.month, sjNow.day, 15, 0, 0)).toISOString();
+        const d2 = new Date(Date.UTC(sjNow.year, sjNow.month, sjNow.day, 17, 0, 0)).toISOString();
+        const d3 = new Date(Date.UTC(sjNow.year, sjNow.month, sjNow.day, 19, 0, 0)).toISOString();
+
+        try {
+          resetStatsStore();
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+
+          // Current ratings after two legacy matches already recorded earlier this month without `from`
+          ratings.setRating('LegacyStrong1', 4.08);
+          ratings.setRating('LegacyStrong2', 3.56);
+          ratings.setRating('LegacyWeak1', 3.42);
+          ratings.setRating('LegacyWeak2', 2.94);
+
+          const legacyMatches = [
+            {
+              id: 'm_legacy_1',
+              winner: 'LegacyStrong1 & LegacyStrong2',
+              loser: 'LegacyWeak1 & LegacyWeak2',
+              winners: ['LegacyStrong1', 'LegacyStrong2'],
+              losers: ['LegacyWeak1', 'LegacyWeak2'],
+              score: '6-0',
+              sets: [[6, 0]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'LegacyStrong1', delta: 0.06 },
+                { name: 'LegacyStrong2', delta: 0.06 },
+                { name: 'LegacyWeak1', delta: -0.06 },
+                { name: 'LegacyWeak2', delta: -0.06 }
+              ],
+              chatId: GROUP_ID,
+              date: d1
+            },
+            {
+              id: 'm_legacy_2',
+              winner: 'LegacyStrong1',
+              loser: 'LegacyWeak1',
+              winners: ['LegacyStrong1'],
+              losers: ['LegacyWeak1'],
+              score: '6-4',
+              sets: [[6, 4]],
+              format: 'vs',
+              ratingChanges: [
+                { name: 'LegacyStrong1', delta: 0.02 },
+                { name: 'LegacyWeak1', delta: -0.02 }
+              ],
+              chatId: GROUP_ID,
+              date: d2
+            }
+          ];
+          resetStatsStore({ matches: legacyMatches });
+
+          // Record a new match in the same month (captures `from` & `to` in ratingChanges)
+          const scoreRes = applyScoreReport({
+            winners: ['LegacyStrong2'],
+            losers: ['LegacyWeak2'],
+            sets: [[6, 0]],
+            chatId: GROUP_ID,
+            date: d3
+          });
+          assert.match(scoreRes, /Recorded: LegacyStrong2 vs LegacyWeak2 \(6-0\)/);
+
+          const allSaved = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+          const newest = allSaved[allSaved.length - 1];
+          assert.equal(newest.ratingChanges[0].from, 3.56);
+          assert.equal(typeof newest.ratingChanges[0].to, 'number');
+
+          // 1. Mode = 'raw'
+          groupsConfig.getGroupConfig = () => ({ name: 'Scoring-Test', leaderboardScoring: 'raw' });
+          const rawBoard = getLeaderboard(GROUP_ID, { now, skipPrune: true });
+          assert.equal(rawBoard.find((p) => p.name === 'LegacyStrong2').points, 32);
+          assert.match(formatLeaderboard(GROUP_ID, { now, skipPrune: true }), /Scoring: smoothed pts\/set/);
+
+          // 2. Switch group config to 'scaled' -> retroactively applies to legacy matches & new match
+          groupsConfig.getGroupConfig = () => ({ name: 'Scoring-Test', leaderboardScoring: 'scaled' });
+          const scaledBoard = getLeaderboard(GROUP_ID, { now, skipPrune: true });
+          assert.equal(scaledBoard.find((p) => p.name === 'LegacyStrong2').points, 23.2);
+          assert.equal(scaledBoard.find((p) => p.name === 'LegacyWeak2').points, 0);
+
+          const scaledText = formatLeaderboard(GROUP_ID, { now, skipPrune: true });
+          assert.match(scaledText, /rating-scaled smoothed pts\/set/);
+          assert.match(scaledText, /23\.2 pts/);
+
+          const scaledAnalytics = buildMonthlyPerformanceAnalytics(GROUP_ID, { now });
+          assert.equal(scaledAnalytics.playerDetails.get('legacystrong2').points, 23.2);
+          const scaledSummary = formatMonthlyWinnersSummary(GROUP_ID, { now, skipPrune: true });
+          assert.match(scaledSummary, /23\.2 pts/);
+
+          // 3. Switch group config to 'elo'
+          groupsConfig.getGroupConfig = () => ({ name: 'Scoring-Test', leaderboardScoring: 'elo' });
+          const eloBoard = getLeaderboard(GROUP_ID, { now, skipPrune: true });
+          const eloWeak2 = eloBoard.find((p) => p.name === 'LegacyWeak2');
+          assert.ok(eloWeak2.points > 10 && eloWeak2.points < 13);
+          assert.match(formatLeaderboard(GROUP_ID, { now, skipPrune: true }), /Elo-adjusted smoothed pts\/set/);
+        } finally {
+          groupsConfig.getGroupConfig = origGetCfg;
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          resetStatsStore();
         }
       });
     });

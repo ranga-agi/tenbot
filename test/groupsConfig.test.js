@@ -18,8 +18,15 @@ const {
   formatGroupConfig,
   formatAllGroupsConfig,
   getQuietHours,
-  parseQuietHours
+  parseQuietHours,
+  parseLeaderboardScoring,
+  normalizeLeaderboardScoring,
+  getLeaderboardScoringMode,
+  addGroup,
+  removeGroup,
+  getSuperAdminLids
 } = require('../lib/groupsConfig');
+const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
 
 describe('groupsConfig', () => {
   describe('normalizeBookingPlayerLists', () => {
@@ -279,6 +286,110 @@ describe('groupsConfig', () => {
         assert.equal(isClubClosedTitle("Normal Booking"), false);
       } finally {
         groupsConfig.getGroupConfig = origGetConfig;
+      }
+    });
+  });
+
+  describe("leaderboardScoring in groupsConfig and groupCommands", () => {
+    it("should parse, normalize, update, format, validate, and reset leaderboardScoring", async () => {
+      const origConfig = JSON.parse(JSON.stringify(loadRawConfig() || {}));
+      try {
+        assert.equal(parseLeaderboardScoring("raw"), "raw");
+        assert.equal(parseLeaderboardScoring("standard"), "raw");
+        assert.equal(parseLeaderboardScoring("scaled"), "scaled");
+        assert.equal(parseLeaderboardScoring("rating-scaled"), "scaled");
+        assert.equal(parseLeaderboardScoring("approach2"), "scaled");
+        assert.equal(parseLeaderboardScoring("elo"), "elo");
+        assert.equal(parseLeaderboardScoring("expected"), "elo");
+        assert.equal(parseLeaderboardScoring("approach1"), "elo");
+        assert.equal(parseLeaderboardScoring("default"), null);
+        assert.equal(parseLeaderboardScoring("reset"), null);
+        assert.equal(parseLeaderboardScoring("invalid_mode"), undefined);
+        assert.equal(normalizeLeaderboardScoring("invalid_mode", "raw"), "raw");
+
+        const jid = getGroupJid("Bot-testing");
+        assert.equal(getLeaderboardScoringMode(jid), "raw");
+
+        const updatedScaled = updateGroupConfig("Bot-testing", { scoringMode: "scaled" });
+        assert.equal(updatedScaled.leaderboardScoring, "scaled");
+        assert.equal(updatedScaled.scoringMode, undefined);
+        assert.equal(getLeaderboardScoringMode(jid), "scaled");
+        assert.equal(getGroupConfig(jid).leaderboardScoring, "scaled");
+        assert.match(formatGroupConfig("Bot-testing"), /\*Leaderboard Scoring:\* scaled \(Rating-Scaled Win\/Loss\)/);
+
+        const updatedElo = updateGroupConfig("Bot-testing", { leaderboardScoring: "elo" });
+        assert.equal(updatedElo.leaderboardScoring, "elo");
+        assert.equal(getLeaderboardScoringMode(jid), "elo");
+        assert.match(formatGroupConfig("Bot-testing"), /\*Leaderboard Scoring:\* elo \(Elo Expected vs Actual\)/);
+
+        assert.throws(
+          () => updateGroupConfig("Bot-testing", { leaderboardScoring: "bogus" }),
+          /Invalid leaderboard scoring mode/
+        );
+
+        const resetRes = updateGroupConfig("Bot-testing", { leaderboardScoring: "default" });
+        assert.equal(resetRes.leaderboardScoring, undefined);
+        assert.equal(getLeaderboardScoringMode(jid), "raw");
+
+        // Verify addGroup accepts object options + validates leaderboardScoring
+        const tempJid = "99999999999999@g.us";
+        const added = addGroup(tempJid, { name: "Temp Scoring Group", leaderboardScoring: "approach2" });
+        assert.equal(added.name, "Temp Scoring Group");
+        assert.equal(added.leaderboardScoring, "scaled");
+        assert.equal(getLeaderboardScoringMode(tempJid), "scaled");
+        removeGroup(tempJid);
+
+        // Verify !setgroupconfig / !groupconfig and executeGroupTool
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand(
+            {},
+            "!setgroupconfig Bot-testing leaderboardScoring=scaled",
+            "dm@s.whatsapp.net",
+            superJid
+          );
+          assert.match(cmdRes, /\*Leaderboard Scoring:\* scaled/);
+          assert.equal(getLeaderboardScoringMode(jid), "scaled");
+
+          const getCmdRes = await handleGroupCommand(
+            {},
+            "!groupconfig Bot-testing",
+            "dm@s.whatsapp.net",
+            superJid
+          );
+          assert.match(getCmdRes, /\*Leaderboard Scoring:\* scaled/);
+
+          const badCmdRes = await handleGroupCommand(
+            {},
+            "!setgroupconfig Bot-testing leaderboardScoring=badvalue",
+            "dm@s.whatsapp.net",
+            superJid
+          );
+          assert.match(badCmdRes, /Invalid leaderboard scoring mode/);
+
+          const toolRes = await executeGroupTool(
+            {},
+            "update_group_config",
+            { jidOrName: "Bot-testing", leaderboardScoring: "elo" },
+            superJid,
+            "dm@s.whatsapp.net"
+          );
+          assert.match(toolRes, /\*Leaderboard Scoring:\* elo/);
+          assert.equal(getLeaderboardScoringMode(jid), "elo");
+
+          const toolResetRes = await executeGroupTool(
+            {},
+            "update_group_config",
+            { jidOrName: "Bot-testing", leaderboardScoring: "default" },
+            superJid,
+            "dm@s.whatsapp.net"
+          );
+          assert.match(toolResetRes, /\*Leaderboard Scoring:\* raw \(Standard\)/);
+          assert.equal(getLeaderboardScoringMode(jid), "raw");
+        }
+      } finally {
+        saveRawConfig(origConfig);
       }
     });
   });
