@@ -514,6 +514,129 @@ describe('recurringCommands', () => {
       const res = await handleRecurringCommand(null, '!help', 'test_chat@g.us', 'Alice', '123@s.whatsapp.net', {});
       assert.equal(res, null);
     });
+
+    it('should parse !triggerrecurring and subcommand trigger aliases while keeping create phrases intact', () => {
+      assert.deepEqual(
+        recurringPollsModule.parseRecurringPollText('!triggerrecurring rec_1'),
+        { action: 'trigger', scheduleId: 'rec_1', targetDayOrDate: null, force: false }
+      );
+      assert.deepEqual(
+        recurringPollsModule.parseRecurringPollText('!triggerrecurring rec_1 next Tuesday --force'),
+        { action: 'trigger', scheduleId: 'rec_1', targetDayOrDate: 'next Tuesday', force: true }
+      );
+      assert.deepEqual(
+        recurringPollsModule.parseRecurringPollText('!recurringpoll trigger 12/08'),
+        { action: 'trigger', scheduleId: null, targetDayOrDate: '12/08', force: false }
+      );
+      assert.deepEqual(
+        recurringPollsModule.parseRecurringPollText('!postrecurring -f rec_2 tomorrow'),
+        { action: 'trigger', scheduleId: 'rec_2', targetDayOrDate: 'tomorrow', force: true }
+      );
+      const createParsed = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm mon');
+      assert.equal(createParsed.action, 'create');
+    });
+
+    it('should route !triggerrecurring with authorization checks and DM support', async () => {
+      const recurringPolls = new Map([
+        ['rec_trig1', {
+          id: 'rec_trig1',
+          remoteJid: 'test_chat@g.us',
+          creator: { name: 'Alice', jid: 'alice@s.whatsapp.net' },
+          size: 4,
+          matchTime: '7pm',
+          matchHour: 19,
+          matchMinute: 0,
+          days: 'mon,tue,wed,thu,fri,sat,sun',
+          daysList: [0, 1, 2, 3, 4, 5, 6],
+          enabled: true,
+          postedMatchDates: []
+        }]
+      ]);
+      let createCalls = [];
+      const mockSock = {
+        isConnected: true,
+        groupMetadata: async () => ({
+          subject: 'Test Group',
+          participants: [
+            { id: 'admin@s.whatsapp.net', admin: 'admin' },
+            { id: 'alice@s.whatsapp.net', admin: null },
+            { id: 'other@s.whatsapp.net', admin: null }
+          ]
+        })
+      };
+      const context = {
+        recurringPolls,
+        activePolls: new Map(),
+        persistPolls: () => {},
+        createMatchPoll: async (...args) => {
+          createCalls.push(args);
+          return { pollId: `trig_poll_${createCalls.length}` };
+        }
+      };
+
+      // Non-admin/non-creator denied
+      const denied = await handleRecurringCommand(mockSock, '!triggerrecurring rec_trig1', 'test_chat@g.us', 'Other', 'other@s.whatsapp.net', context);
+      assert.match(denied, /Only the creator of this recurring poll or group admins/i);
+      assert.equal(createCalls.length, 0);
+
+      // Creator succeeds
+      const creatorRes = await handleRecurringCommand(mockSock, '!triggerrecurring tomorrow', 'test_chat@g.us', 'Alice', 'alice@s.whatsapp.net', context);
+      assert.match(creatorRes, /✅ Triggered poll for recurring schedule `rec_trig1`/);
+      assert.equal(createCalls.length, 1);
+      assert.equal(createCalls[0][1], 'test_chat@g.us');
+
+      // Admin triggers from DM using scheduleId directly (posts to sched.remoteJid)
+      const dmRes = await handleRecurringCommand(mockSock, '!recurringpoll trigger rec_trig1 tomorrow', 'admin@s.whatsapp.net', 'Admin', 'admin@s.whatsapp.net', context);
+      assert.match(dmRes, /✅ Triggered poll for recurring schedule `rec_trig1`/);
+      assert.equal(createCalls.length, 2);
+      assert.equal(createCalls[1][1], 'test_chat@g.us');
+    });
+
+    it('should execute trigger_recurring_poll via commands.executeTool', async () => {
+      const recurringPolls = new Map([
+        ['rec_tool_trig', {
+          id: 'rec_tool_trig',
+          remoteJid: 'test_chat@g.us',
+          creator: { name: 'Alice', jid: 'alice@s.whatsapp.net' },
+          size: 4,
+          matchTime: '7pm',
+          matchHour: 19,
+          matchMinute: 0,
+          days: 'mon,tue,wed,thu,fri,sat,sun',
+          daysList: [0, 1, 2, 3, 4, 5, 6],
+          enabled: true,
+          postedMatchDates: []
+        }]
+      ]);
+      const mockSock = {
+        isConnected: true,
+        sendMessage: async (jid, payload) => ({
+          key: { id: payload?.poll ? 'tool_poll_1' : 'msg_1', remoteJid: jid }
+        }),
+        groupMetadata: async () => ({
+          subject: 'Test Group',
+          participants: [{ id: 'admin@s.whatsapp.net', admin: 'admin' }]
+        })
+      };
+      const activePolls = new Map();
+      const context = {
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        messageStore: new Map(),
+        latestPollIdByChat: new Map()
+      };
+      const res = await commands.executeTool(
+        mockSock,
+        'test_chat@g.us',
+        'Admin',
+        { name: 'trigger_recurring_poll', input: { scheduleId: 'rec_tool_trig', targetDayOrDate: 'tomorrow' } },
+        { key: { participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(res, /✅ Triggered poll for recurring schedule `rec_tool_trig`/);
+      assert.equal(activePolls.has('tool_poll_1'), true);
+    });
   });
 
   describe('executeRecurringTool', () => {

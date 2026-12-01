@@ -10,6 +10,7 @@ const {
   detectManualPlayerBookings,
   checkAndExecuteAdvanceBookings,
   checkAndPostRecurringPolls
+  , triggerRecurringPoll
 } = require('../lib/recurringPolls');
 const scvcc = require('../lib/scvcc');
 const pollTime = require('../lib/pollTime');
@@ -2150,6 +2151,208 @@ describe('recurringPolls', () => {
       } finally {
         groupsConfig.saveRawConfig(origConfig);
       }
+    });
+
+    it('triggerRecurringPoll manually posts missed instance outside grace window, clears postAttempts and unskips date', async () => {
+      const mockSock = { isConnected: true, sendMessage: async () => ({ key: { id: 'manual_poll_1' } }) };
+      let persisted = 0;
+      let capturedArgs = null;
+      const sched = {
+        id: 'rec_mv6ecc19',
+        remoteJid: '120363402559062529@g.us',
+        size: 12,
+        matchTime: '7pm',
+        matchHour: 19,
+        matchMinute: 0,
+        postTime: '8:45pm',
+        postHour: 20,
+        postMinute: 45,
+        postTimesByDay: {
+          2: { hour: 20, minute: 45, postHour: 20, postMinute: 45, daysBefore: 1, postDayIndex: 1, display: '8:45 PM' }
+        },
+        days: 'tue',
+        daysList: [2],
+        enabled: true,
+        postedMatchDates: [],
+        skippedMatchDates: ['2026-12-01'],
+        postAttempts: { '2026-12-01': { count: 2, lastAttemptAt: 123, staleLogged: true } },
+        instanceSlotOverrides: { '2026-12-01': 8 },
+        instanceCourtSkips: { '2026-12-01': ['Court 3'] },
+        advanceBookings: {
+          '2026-12-01': { targetDateMDY: '12/1/2026', autoBookedCourts: [{ court: 'Court 1', reservationId: 'r1', players: ['Alice'] }] }
+        }
+      };
+
+      // Remove Dec 1 skip when explicit date 'tomorrow' (2026-12-01) is triggered at Mon Nov 30 22:50 (past 90m grace window)
+      const res = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls: new Map([['rec_mv6ecc19', sched]]),
+        activePolls: new Map(),
+        persistPolls: () => { persisted++; },
+        scheduleId: 'rec_mv6ecc19',
+        targetDayOrDate: 'tomorrow',
+        chatId: sched.remoteJid,
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 22, minute: 50 },
+        createMatchPoll: async (...args) => {
+          capturedArgs = args;
+          return { pollId: 'manual_poll_1' };
+        }
+      });
+
+      assert.match(res, /✅ Triggered poll for recurring schedule `rec_mv6ecc19`/);
+      assert.match(res, /manual_poll_1/);
+      assert.ok(capturedArgs);
+      assert.equal(capturedArgs[2], 8, 'Should apply instanceSlotOverride');
+      assert.equal(capturedArgs[23].targetDateMDY, '12/1/2026');
+      assert.deepEqual(capturedArgs[23].skippedCourts, ['Court 3']);
+      assert.equal(sched.postedMatchDates.includes('2026-12-01'), true);
+      assert.equal(sched.lastPostedMatchDate, '2026-12-01');
+      assert.equal(sched.postAttempts['2026-12-01'], undefined);
+      assert.equal(sched.skippedMatchDates.includes('2026-12-01'), false);
+      assert.equal(sched.advanceBookings['2026-12-01'].pollCreated, true);
+      assert.equal(persisted > 0, true);
+    });
+
+    it('triggerRecurringPoll computes exact playAt for dates >7 days away through createMatchPoll and respects duplicate guard & --force', async () => {
+      const sentPolls = [];
+      const mockSock = {
+        isConnected: true,
+        sendMessage: async (jid, payload) => {
+          if (payload?.poll) {
+            const id = `poll_${sentPolls.length + 1}`;
+            sentPolls.push({ id, jid, payload });
+            return { key: { id, remoteJid: jid } };
+          }
+          if (payload?.delete) {
+            return { key: payload.delete };
+          }
+          return { key: { id: 'msg_1', remoteJid: jid } };
+        }
+      };
+      const activePolls = new Map();
+      const recurringPolls = new Map([['rec_future', {
+        id: 'rec_future',
+        remoteJid: '120363402559062529@g.us',
+        size: 4,
+        matchTime: '7pm',
+        matchHour: 19,
+        matchMinute: 0,
+        days: 'tue',
+        daysList: [2],
+        enabled: true,
+        lineupGeneration: 'none',
+        checkCourts: false,
+        postedMatchDates: []
+      }]]);
+
+      // Trigger Dec 15 (15 days ahead of Nov 30) using omitted scheduleId
+      const res1 = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        scheduleId: '2026-12-15',
+        chatId: '120363402559062529@g.us',
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 12, minute: 0 },
+        context: { activePolls, recurringPolls, persistPolls: () => {}, messageStore: new Map(), latestPollIdByChat: new Map() }
+      });
+
+      assert.match(res1, /✅ Triggered poll for recurring schedule `rec_future`/);
+      assert.equal(activePolls.has('poll_1'), true);
+      const p1 = activePolls.get('poll_1');
+      assert.equal(p1.targetDateMDY, '12/15/2026');
+      const sjPlayParts = pollTime.getSanJoseParts(new Date(p1.playAt));
+      assert.equal(sjPlayParts.year, 2026);
+      assert.equal(sjPlayParts.month, 11);
+      assert.equal(sjPlayParts.day, 15);
+
+      // Second trigger without --force should refuse
+      const resDup = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        scheduleId: 'rec_future',
+        targetDayOrDate: '2026-12-15',
+        chatId: '120363402559062529@g.us',
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 12, minute: 5 },
+        context: { activePolls, recurringPolls, persistPolls: () => {}, messageStore: new Map(), latestPollIdByChat: new Map() }
+      });
+      assert.match(resDup, /poll_1.*already exists.*--force/i);
+
+      // Trigger with --force replaces poll_1 with poll_2
+      const resForce = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        scheduleId: 'rec_future',
+        targetDayOrDate: '2026-12-15',
+        force: true,
+        chatId: '120363402559062529@g.us',
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 12, minute: 10 },
+        context: { activePolls, recurringPolls, persistPolls: () => {}, messageStore: new Map(), latestPollIdByChat: new Map() }
+      });
+      assert.match(resForce, /✅ Triggered poll for recurring schedule `rec_future`/);
+      assert.match(resForce, /Replacing previous poll/);
+      assert.equal(activePolls.has('poll_1'), false);
+      assert.equal(activePolls.has('poll_2'), true);
+    });
+
+    it('triggerRecurringPoll keeps postedMatchDates unmarked on failure and rejects past dates or passed times without --force', async () => {
+      const mockSock = { isConnected: true };
+      const sched = {
+        id: 'rec_guard',
+        remoteJid: '120363402559062529@g.us',
+        size: 4,
+        matchTime: '7pm',
+        matchHour: 19,
+        matchMinute: 0,
+        days: 'mon',
+        daysList: [1],
+        enabled: true,
+        postedMatchDates: []
+      };
+      const recurringPolls = new Map([['rec_guard', sched]]);
+
+      const pastDateRes = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls: new Map(),
+        scheduleId: 'rec_guard',
+        targetDayOrDate: '2026-11-29',
+        chatId: sched.remoteJid,
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 10, minute: 0 }
+      });
+      assert.match(pastDateRes, /already passed/i);
+
+      const pastTimeRes = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls: new Map(),
+        scheduleId: 'rec_guard',
+        targetDayOrDate: 'today',
+        chatId: sched.remoteJid,
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 20, minute: 0 }
+      });
+      assert.match(pastTimeRes, /Match time .* has already passed.*--force/i);
+
+      const failRes = await triggerRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        activePolls: new Map(),
+        scheduleId: 'rec_guard',
+        targetDayOrDate: 'tomorrow',
+        chatId: sched.remoteJid,
+        customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 20, minute: 0 },
+        createMatchPoll: async () => ({ err: 'Failed to send poll', sendFailed: true })
+      });
+      assert.match(failRes, /⚠️ Failed to trigger poll/);
+      assert.equal(sched.postedMatchDates.length, 0);
     });
   });
 });

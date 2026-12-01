@@ -72,6 +72,8 @@ describe('help', () => {
     assert.match(text, /`--pre-allocate-slots` — Include pre-allocated court slots/);
     assert.match(text, /advance court pre-booking/i);
     assert.match(text, /!recurringpoll advancedbookings/i);
+    assert.match(text, /!triggerrecurring/i);
+    assert.equal(helpText('triggerrecurring', false), text);
   });
 
   it('should return detailed help for "!help setslots" including multi-time slot limits', () => {

@@ -600,7 +600,8 @@ async function getResponse(sock, rawText, chatId, sender, msg, contextOverride =
     const senderJid = msg?.key?.participant || msg?.key?.remoteJid;
     return await recurringCommands.handleRecurringCommand(sock, normalizedPromptText, chatId, sender, senderJid, {
       ...context,
-      cancelOrDeletePoll: (s, rJid, pId) => pollCommands.cancelOrDeletePoll(s, rJid, pId, context)
+      cancelOrDeletePoll: (s, rJid, pId, opts) => pollCommands.cancelOrDeletePoll(s, rJid, pId, context, opts),
+      createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context)
     });
   }
 
