@@ -52,6 +52,7 @@ const makeWASocket = require('@whiskeysockets/baileys').default;
 const {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   DisconnectReason,
   Browsers,
@@ -1098,9 +1099,36 @@ if (require.main === module) {
   }, DAILY_ACTIVITY_SAVE_INTERVAL_MS);
 }
 
+let lastGoodWaVersion = null;
+
+async function resolveWaVersion() {
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    const waRes = await fetchLatestWaWebVersion({ timeout: 10000 }).catch(() => null);
+    if (waRes?.isLatest && Array.isArray(waRes.version)) {
+      lastGoodWaVersion = waRes.version;
+      return { version: waRes.version, source: 'wa-web' };
+    }
+  }
+  if (typeof fetchLatestBaileysVersion === 'function') {
+    const baileysRes = await fetchLatestBaileysVersion({ timeout: 10000 }).catch(() => null);
+    if (baileysRes?.isLatest && Array.isArray(baileysRes.version)) {
+      lastGoodWaVersion = baileysRes.version;
+      return { version: baileysRes.version, source: 'baileys-master' };
+    }
+    if (lastGoodWaVersion) {
+      return { version: lastGoodWaVersion, source: 'cached' };
+    }
+    return { version: baileysRes?.version, source: 'bundled' };
+  }
+  return { version: lastGoodWaVersion || undefined, source: lastGoodWaVersion ? 'cached' : 'default' };
+}
+
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-  const { version } = await fetchLatestBaileysVersion();
+  const { version, source: versionSource } = await resolveWaVersion();
+  if (Array.isArray(version)) {
+    console.log(`[wa] Using WhatsApp Web version [${version.join('.')}] (source: ${versionSource})`);
+  }
 
   const sock = makeWASocket({
     auth: state,
@@ -1190,17 +1218,22 @@ async function startBot() {
         ? 'Connection Terminated / closed by WhatsApp (routine transient disconnect)'
         : (statusCode === DisconnectReason.restartRequired ? 'Restart required by server' : errorMsg);
 
+      consecutiveDisconnects += 1;
+      const baseDelayMs = statusCode === 405 ? 10000 : 3000;
+      const delayMs = Math.min(60000, baseDelayMs * Math.pow(2, Math.min(consecutiveDisconnects - 1, 4)));
+
       console.log(
         `⚠️ [${new Date().toISOString()}] Connection closed (status: ${statusCode || 'unknown'}, reason: ${reasonDesc}).`,
-        shouldReconnect ? 'Reconnecting in 3 seconds...' : 'Logged out -- delete auth_info_baileys/ and re-scan to log in again.'
+        shouldReconnect ? `Reconnecting in ${Math.round(delayMs / 1000)} seconds...` : 'Logged out -- delete auth_info_baileys/ and re-scan to log in again.'
       );
 
       if (shouldReconnect) {
-        scheduleReconnect(3000);
+        scheduleReconnect(delayMs);
       } else {
         console.warn(`🚨 [${new Date().toISOString()}] WhatsApp session reported logged out (status ${statusCode || 401}). If unintended, delete auth_info_baileys/ and restart to link again.`);
       }
     } else if (connection === 'open') {
+      consecutiveDisconnects = 0;
       const currMeName = sock.user?.name || sock.authState?.creds?.me?.name;
       const currMeId = sock.user?.id || sock.authState?.creds?.me?.id;
       const currMeLid = sock.user?.lid || sock.authState?.creds?.me?.lid;
@@ -1650,6 +1683,7 @@ async function startBot() {
 
 let isStarting = false;
 let reconnectTimeout = null;
+let consecutiveDisconnects = 0;
 
 function scheduleReconnect(delayMs = 3000) {
   if (reconnectTimeout) {
