@@ -9094,4 +9094,48 @@ describe('pollCommands', () => {
       assert.match(dmOut, /Chat\/Group: group1@g\.us\nPoll p_manual: User-Created Manual Match Poll\.\nTitle: Friday evening 6pm doubles\?/);
     });
   });
+
+  describe("Aborts without saving phantom mock_poll_ when live poll send fails", () => {
+    it("returns sendFailed error and does not persist mock_poll_ when sock.sendMessage throws or lacks key.id", async () => {
+      let persisted = false;
+      const activePolls = new Map();
+      const latestPollIdByChat = new Map();
+      const messageStore = new Map();
+      const context = {
+        activePolls,
+        latestPollIdByChat,
+        messageStore,
+        persistPolls: () => { persisted = true; }
+      };
+
+      const throwingSock = {
+        sendMessage: async () => {
+          throw new Error("Connection Closed");
+        }
+      };
+      const res1 = await createMatchPoll(
+        throwingSock, "group1@g.us", 4, "Tomorrow 7pm", "tomorrow", "7pm",
+        "Alice", "alice@s.whatsapp.net", false, null, false, false, false, false, false, false,
+        null, null, null, null, null, null, null, context
+      );
+      assert.equal(res1.sendFailed, true);
+      assert.match(res1.err, /Connection Closed/);
+      assert.equal(activePolls.size, 0);
+      assert.equal(latestPollIdByChat.size, 0);
+      assert.equal(messageStore.size, 0);
+      assert.equal(persisted, false);
+
+      const emptyAckSock = {
+        sendMessage: async () => ({})
+      };
+      const res2 = await createMatchPoll(
+        emptyAckSock, "group1@g.us", 4, "Tomorrow 7pm", "tomorrow", "7pm",
+        "Alice", "alice@s.whatsapp.net", false, null, false, false, false, false, false, false,
+        null, null, null, null, null, null, null, context
+      );
+      assert.equal(res2.sendFailed, true);
+      assert.equal(activePolls.size, 0);
+      assert.equal(persisted, false);
+    });
+  });
 });

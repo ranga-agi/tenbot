@@ -22,6 +22,10 @@ const {
   parseLeaderboardScoring,
   normalizeLeaderboardScoring,
   getLeaderboardScoringMode,
+  DEFAULT_RECURRING_POST_GRACE_MINUTES,
+  parseRecurringPostGraceMinutes,
+  normalizeRecurringPostGraceMinutes,
+  getRecurringPostGraceMinutes,
   addGroup,
   removeGroup,
   getSuperAdminLids
@@ -387,6 +391,80 @@ describe('groupsConfig', () => {
           );
           assert.match(toolResetRes, /\*Leaderboard Scoring:\* raw \(Standard\)/);
           assert.equal(getLeaderboardScoringMode(jid), "raw");
+        }
+      } finally {
+        saveRawConfig(origConfig);
+      }
+    });
+  });
+
+  describe('recurringPostGraceMinutes in groupsConfig and groupCommands', () => {
+    it('should parse, normalize, update, format, validate, and reset recurringPostGraceMinutes', async () => {
+      assert.equal(DEFAULT_RECURRING_POST_GRACE_MINUTES, 90);
+      assert.equal(parseRecurringPostGraceMinutes(90), 90);
+      assert.equal(parseRecurringPostGraceMinutes('45m'), 45);
+      assert.equal(parseRecurringPostGraceMinutes('1.5h'), 90);
+      assert.equal(parseRecurringPostGraceMinutes('2 hours'), 120);
+      assert.equal(parseRecurringPostGraceMinutes('default'), null);
+      assert.equal(parseRecurringPostGraceMinutes('reset'), null);
+      assert.equal(parseRecurringPostGraceMinutes(null), null);
+      assert.equal(parseRecurringPostGraceMinutes(0), undefined);
+      assert.equal(parseRecurringPostGraceMinutes(-10), undefined);
+      assert.equal(parseRecurringPostGraceMinutes(2000), undefined);
+      assert.equal(parseRecurringPostGraceMinutes('invalid'), undefined);
+      assert.equal(normalizeRecurringPostGraceMinutes('bad', 90), 90);
+
+      const origConfig = JSON.parse(JSON.stringify(loadRawConfig() || {}));
+      try {
+        const jid = getGroupJid('Bot-testing');
+        assert.ok(jid, 'Bot-testing JID should exist');
+
+        assert.equal(getRecurringPostGraceMinutes(jid), 90);
+        assert.equal(getGroupConfig(jid).recurringPostGraceMinutes, 90);
+
+        updateGroupConfig('Bot-testing', { recurringPostGraceMinutes: '2h' });
+        assert.equal(getRecurringPostGraceMinutes(jid), 120);
+        assert.match(formatGroupConfig('Bot-testing'), /\*Recurring Poll Post Grace:\* 120 mins/);
+        assert.match(formatAllGroupsConfig(), /\*Recurring Poll Post Grace:\* 120 mins/);
+
+        updateGroupConfig('Bot-testing', { postGraceMinutes: '30m' });
+        assert.equal(getRecurringPostGraceMinutes(jid), 30);
+        assert.equal(loadRawConfig().groups[jid].postGraceMinutes, undefined);
+        assert.equal(loadRawConfig().groups[jid].recurringPostGraceMinutes, 30);
+
+        assert.throws(() => updateGroupConfig('Bot-testing', { recurringPostGraceMinutes: '0' }), /Invalid recurring post grace window/);
+        assert.throws(() => updateGroupConfig('Bot-testing', { recurringPostGraceMinutes: 'abc' }), /Invalid recurring post grace window/);
+
+        updateGroupConfig('Bot-testing', { recurringPostGraceMinutes: 'default' });
+        assert.equal(getRecurringPostGraceMinutes(jid), 90);
+        assert.equal(loadRawConfig().groups[jid].recurringPostGraceMinutes, undefined);
+
+        const tempJid = '999999999999999@g.us';
+        addGroup(tempJid, { name: 'GraceTestGroup', recurringPostGraceMinutes: '45m' });
+        assert.equal(getRecurringPostGraceMinutes(tempJid), 45);
+        removeGroup(tempJid);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand(
+            {},
+            '!setgroupconfig Bot-testing recurringPostGraceMinutes=60m',
+            'dm@s.whatsapp.net',
+            superJid
+          );
+          assert.match(cmdRes, /\*Recurring Poll Post Grace:\* 60 mins/);
+          assert.equal(getRecurringPostGraceMinutes(jid), 60);
+
+          const toolResetRes = await executeGroupTool(
+            {},
+            'update_group_config',
+            { jidOrName: 'Bot-testing', recurringPostGraceMinutes: 'default' },
+            superJid,
+            'dm@s.whatsapp.net'
+          );
+          assert.match(toolResetRes, /\*Recurring Poll Post Grace:\* 90 mins/);
+          assert.equal(getRecurringPostGraceMinutes(jid), 90);
         }
       } finally {
         saveRawConfig(origConfig);

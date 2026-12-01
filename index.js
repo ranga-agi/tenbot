@@ -192,7 +192,15 @@ const chatHistories = new Map();
 
 // Active WhatsApp socket reference
 let botSock = null;
+let isBotConnected = false;
 ratings.setBotSocket(null);
+
+function isSocketReady(sock = botSock) {
+  if (!sock || sock !== botSock || !isBotConnected) return false;
+  if (sock.isConnected === false) return false;
+  if (sock.ws && typeof sock.ws.readyState === 'number' && sock.ws.readyState !== 1) return false;
+  return true;
+}
 
 // Poll-related state and voter mappings persisted per group
 const {
@@ -1026,7 +1034,7 @@ if (require.main === module) {
 
   // Daily message history pruning sweep (runs once per 24 hours)
   setInterval(async () => {
-    if (botSock) {
+    if (isSocketReady()) {
       try {
         await playerCommands.publishMonthlyLeaderboards(botSock);
       } catch (err) {
@@ -1039,7 +1047,7 @@ if (require.main === module) {
 
   // Check every 15 minutes at the start of a month (once outside quiet hours) to publish prior month leaderboard
   setInterval(() => {
-    if (botSock) {
+    if (isSocketReady()) {
       playerCommands.publishMonthlyLeaderboards(botSock).catch((err) => {
         console.error('[leaderboard] Error in monthly leaderboard publish sweep:', err.message);
       });
@@ -1047,7 +1055,7 @@ if (require.main === module) {
   }, 15 * 60 * 1000);
 
   setInterval(() => {
-    if (botSock) {
+    if (isSocketReady()) {
       pollCommands.checkAndSendPollReminders(botSock, getPollContext());
       pollCommands.checkCourtReleases(botSock, getPollContext());
       pollCommands.checkPendingLineupGenerations(botSock, getPollContext());
@@ -1055,7 +1063,7 @@ if (require.main === module) {
   }, POLL_REMINDER_CHECK_INTERVAL_MS);
 
   setInterval(() => {
-    if (botSock) {
+    if (isSocketReady()) {
       recurringPollsModule.checkAndExecuteAdvanceBookings({
         sock: botSock,
         recurringPolls,
@@ -1089,7 +1097,7 @@ if (require.main === module) {
   const DAILY_ACTIVITY_SAVE_INTERVAL_MS = 24 * 60 * 60 * 1000;
   setInterval(async () => {
     playerActivity.save();
-    if (botSock) {
+    if (isSocketReady()) {
       try {
         await playerActivity.checkInactivityMilestonesForAllGroups(botSock, getPollContext());
       } catch (err) {
@@ -1146,6 +1154,8 @@ async function startBot() {
     }
   });
   botSock = sock;
+  isBotConnected = false;
+  sock.isConnected = false;
 
   ratings.setBotSocket(sock);
 
@@ -1208,6 +1218,10 @@ async function startBot() {
     }
 
     if (connection === 'close') {
+      sock.isConnected = false;
+      if (botSock === sock) {
+        isBotConnected = false;
+      }
       const statusCode = lastDisconnect?.error instanceof Boom
         ? lastDisconnect.error.output?.statusCode
         : null;
@@ -1233,6 +1247,10 @@ async function startBot() {
         console.warn(`🚨 [${new Date().toISOString()}] WhatsApp session reported logged out (status ${statusCode || 401}). If unintended, delete auth_info_baileys/ and restart to link again.`);
       }
     } else if (connection === 'open') {
+      sock.isConnected = true;
+      if (botSock === sock) {
+        isBotConnected = true;
+      }
       consecutiveDisconnects = 0;
       const currMeName = sock.user?.name || sock.authState?.creds?.me?.name;
       const currMeId = sock.user?.id || sock.authState?.creds?.me?.id;
@@ -1275,6 +1293,7 @@ async function startBot() {
         console.error('[groups] Failed to pre-fetch groups on connection open:', err.message);
       }
 
+      if (!isSocketReady(sock)) return;
       const context = getPollContext();
       playerCommands.publishMonthlyLeaderboards(sock).catch((err) => {
         console.error('[leaderboard] Error publishing monthly leaderboard on startup:', err.message);
@@ -1700,6 +1719,8 @@ async function launchBot() {
   isStarting = true;
   try {
     if (botSock) {
+      isBotConnected = false;
+      botSock.isConnected = false;
       try {
         botSock.ev.removeAllListeners();
         botSock.end(undefined);

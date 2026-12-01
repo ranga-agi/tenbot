@@ -740,5 +740,51 @@ describe('Multi-Time Poll Feature', () => {
       });
       assert.ok(simOut.includes('Multi-time (2 time options'));
     });
+
+    it('aborts without saving phantom sim_multi_ poll if live sock.sendMessage throws', async () => {
+      let persisted = false;
+      const activePolls = new Map();
+      const latestPollIdByChat = new Map();
+      const messageStore = new Map();
+      const failingSock = {
+        sendMessage: async () => {
+          throw new Error('Connection Closed');
+        }
+      };
+
+      const res = await createMatchPoll(
+        failingSock,
+        '120363403838804497@g.us',
+        null,
+        'Saturday 8am(4), 9:30am(8)',
+        'Saturday',
+        null,
+        'Pramod',
+        '11111@s.whatsapp.net',
+        false,
+        null,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        { activePolls, latestPollIdByChat, messageStore, persistPolls: () => { persisted = true; } }
+      );
+
+      assert.equal(res.sendFailed, true);
+      assert.match(res.err, /Connection Closed/);
+      assert.equal(activePolls.size, 0);
+      assert.equal(latestPollIdByChat.size, 0);
+      assert.equal(messageStore.size, 0);
+      assert.equal(persisted, false);
+    });
   });
 });

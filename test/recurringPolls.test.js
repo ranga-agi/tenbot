@@ -15,6 +15,7 @@ const scvcc = require('../lib/scvcc');
 const pollTime = require('../lib/pollTime');
 const pollCommands = require('../lib/commands/poll');
 const recurringPollsModule = require('../lib/recurringPolls');
+const groupsConfig = require('../lib/groupsConfig');
 
 describe('recurringPolls', () => {
   describe('parseDaysOfWeek', () => {
@@ -1969,6 +1970,185 @@ describe('recurringPolls', () => {
       } finally {
         scvcc.modifyCourtBooking = origModify;
         scvcc.checkCourtAvailability = origCheckAvail;
+      }
+    });
+  });
+
+  describe('checkAndPostRecurringPolls connection hardening and configurable grace window', () => {
+    it('skips sweeps when sock is null, marked disconnected, or has non-open ws readyState', async () => {
+      let createCalled = 0;
+      const sched = {
+        id: 'rec_conn_guard',
+        remoteJid: '120363402559062529@g.us',
+        size: 4,
+        matchTime: '7pm',
+        matchHour: 19,
+        matchMinute: 0,
+        postTime: '8:45pm',
+        postHour: 20,
+        postMinute: 45,
+        postTimesByDay: {
+          2: { hour: 20, minute: 45, postHour: 20, postMinute: 45, daysBefore: 1, postDayIndex: 1, display: '8:45 PM' }
+        },
+        days: 'tue',
+        daysList: [2],
+        enabled: true,
+        postedMatchDates: []
+      };
+      const recurringPolls = new Map([[sched.id, sched]]);
+      const mon9pm = { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 21, minute: 0 };
+
+      await checkAndPostRecurringPolls({
+        sock: null,
+        recurringPolls,
+        persistPolls: () => {},
+        createMatchPoll: async () => { createCalled++; return { pollId: 'p1' }; },
+        getTargetGroupJid: async () => sched.remoteJid,
+        customSanJoseParts: mon9pm
+      });
+      await checkAndPostRecurringPolls({
+        sock: { isConnected: false, sendMessage: async () => ({ key: { id: 'p1' } }) },
+        recurringPolls,
+        persistPolls: () => {},
+        createMatchPoll: async () => { createCalled++; return { pollId: 'p1' }; },
+        getTargetGroupJid: async () => sched.remoteJid,
+        customSanJoseParts: mon9pm
+      });
+      await checkAndPostRecurringPolls({
+        sock: { ws: { readyState: 3 }, sendMessage: async () => ({ key: { id: 'p1' } }) },
+        recurringPolls,
+        persistPolls: () => {},
+        createMatchPoll: async () => { createCalled++; return { pollId: 'p1' }; },
+        getTargetGroupJid: async () => sched.remoteJid,
+        customSanJoseParts: mon9pm
+      });
+      assert.equal(createCalled, 0);
+    });
+
+    it('does NOT mark postedMatchDates on sendFailed or thrown exceptions and retries until succeeding within grace window', async () => {
+      const origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      try {
+        const sched = {
+          id: 'rec_send_retry',
+          remoteJid: '120363403838804497@g.us',
+          size: 4,
+          matchTime: '7pm',
+          matchHour: 19,
+          matchMinute: 0,
+          postTime: '8:45pm',
+          postHour: 20,
+          postMinute: 45,
+          postTimesByDay: {
+            2: { hour: 20, minute: 45, postHour: 20, postMinute: 45, daysBefore: 1, postDayIndex: 1, display: '8:45 PM' }
+          },
+          days: 'tue',
+          daysList: [2],
+          enabled: true,
+          postedMatchDates: []
+        };
+        const recurringPolls = new Map([[sched.id, sched]]);
+        const mon9pm = { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 21, minute: 0 };
+        const mockSock = { isConnected: true, sendMessage: async () => ({ key: { id: 'ok' } }) };
+
+        for (let i = 0; i < 2; i++) {
+          await checkAndPostRecurringPolls({
+            sock: mockSock,
+            recurringPolls,
+            persistPolls: () => {},
+            createMatchPoll: async () => ({ err: 'Failed to send poll message: Connection Closed', sendFailed: true }),
+            getTargetGroupJid: async () => sched.remoteJid,
+            customSanJoseParts: mon9pm
+          });
+          await checkAndPostRecurringPolls({
+            sock: mockSock,
+            recurringPolls,
+            persistPolls: () => {},
+            createMatchPoll: async () => { throw new Error('Stream Errored (restart required)'); },
+            getTargetGroupJid: async () => sched.remoteJid,
+            customSanJoseParts: mon9pm
+          });
+        }
+        assert.equal(sched.postedMatchDates.includes('2026-12-01'), false);
+        assert.notEqual(sched.lastPostedMatchDate, '2026-12-01');
+
+        let posted = false;
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls,
+          persistPolls: () => {},
+          createMatchPoll: async () => { posted = true; return { pollId: 'poll_recovered' }; },
+          getTargetGroupJid: async () => sched.remoteJid,
+          customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 21, minute: 50 }
+        });
+        assert.equal(posted, true);
+        assert.equal(sched.postedMatchDates.includes('2026-12-01'), true);
+      } finally {
+        groupsConfig.saveRawConfig(origConfig);
+      }
+    });
+
+    it('enforces default 90-minute cutoff and honors per-group configurable recurringPostGraceMinutes', async () => {
+      const origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      try {
+        const groupJid = groupsConfig.getGroupJid('Bot-testing');
+        groupsConfig.updateGroupConfig(groupJid, { recurringPostGraceMinutes: 'default' });
+
+        const makeSched = (id) => ({
+          id,
+          remoteJid: groupJid,
+          size: 4,
+          matchTime: '7pm',
+          matchHour: 19,
+          matchMinute: 0,
+          postTime: '8:45pm',
+          postHour: 20,
+          postMinute: 45,
+          postTimesByDay: {
+            2: { hour: 20, minute: 45, postHour: 20, postMinute: 45, daysBefore: 1, postDayIndex: 1, display: '8:45 PM' }
+          },
+          days: 'tue',
+          daysList: [2],
+          enabled: true,
+          postedMatchDates: []
+        });
+
+        const mockSock = { isConnected: true, sendMessage: async () => ({ key: { id: 'ok' } }) };
+
+        let callsAt90 = 0;
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls: new Map([['rec_cutoff_90', makeSched('rec_cutoff_90')]]),
+          persistPolls: () => {},
+          createMatchPoll: async () => { callsAt90++; return { pollId: 'p90' }; },
+          getTargetGroupJid: async () => groupJid,
+          customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 22, minute: 15 }
+        });
+        assert.equal(callsAt90, 0, 'Should skip at >= 90 minutes past postTime under default 90m grace');
+
+        groupsConfig.updateGroupConfig(groupJid, { recurringPostGraceMinutes: 150 });
+        let callsAt120 = 0;
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls: new Map([['rec_grace_150_ok', makeSched('rec_grace_150_ok')]]),
+          persistPolls: () => {},
+          createMatchPoll: async () => { callsAt120++; return { pollId: 'p120' }; },
+          getTargetGroupJid: async () => groupJid,
+          customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 22, minute: 45 }
+        });
+        assert.equal(callsAt120, 1, 'Should still post at +120m when group recurringPostGraceMinutes=150');
+
+        let callsAt150 = 0;
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls: new Map([['rec_grace_150_skip', makeSched('rec_grace_150_skip')]]),
+          persistPolls: () => {},
+          createMatchPoll: async () => { callsAt150++; return { pollId: 'p150' }; },
+          getTargetGroupJid: async () => groupJid,
+          customSanJoseParts: { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 23, minute: 15 }
+        });
+        assert.equal(callsAt150, 0, 'Should skip at >= 150m when group recurringPostGraceMinutes=150');
+      } finally {
+        groupsConfig.saveRawConfig(origConfig);
       }
     });
   });
