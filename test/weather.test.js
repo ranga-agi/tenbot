@@ -386,8 +386,7 @@ describe('weather hourly infographic & poll integration', () => {
     };
     const pollCmdRes = await routeCommand(null, '!weather', 'chat@g.us', 'Alice', {}, pollContext);
     assert.equal(Buffer.isBuffer(pollCmdRes.image), true);
-    assert.match(pollCmdRes.caption, /^✅ \*Play Window \(Evening Hit/);
-    assert.doesNotMatch(pollCmdRes.caption, /Weather for|Sunset/i);
+    assert.equal(pollCmdRes.caption, undefined);
 
     const sent = [];
     const mockSock = {
@@ -407,6 +406,7 @@ describe('weather hourly infographic & poll integration', () => {
     );
     assert.equal(sent.length, 1);
     assert.equal(Buffer.isBuffer(sent[0].payload.image), true);
+    assert.equal(sent[0].payload.caption, undefined);
     assert.match(toolRes, /Hourly weather infographic image has been sent/);
   });
 });
