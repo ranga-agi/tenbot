@@ -211,6 +211,44 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(multiWindows.length, 2);
     assert.equal(multiWindows[0].shortTimeLabel, '9:00 AM');
     assert.equal(multiWindows[1].shortTimeLabel, '5:00 PM');
+
+    // Resolved polls/slots whose play time has not yet passed should be included; expired ones excluded
+    const resolvedPolls = new Map([
+      ['poll_resolved_upcoming', {
+        remoteJid: 'chat@g.us',
+        title: 'Resolved Evening Match',
+        status: 'resolved',
+        size: 8,
+        bookingDuration: 90,
+        playAt: '2026-12-02T03:00:00.000Z' // Dec 1 7:00 PM PST
+      }],
+      ['poll_resolved_past', {
+        remoteJid: 'chat@g.us',
+        title: 'Resolved Morning Match',
+        status: 'resolved',
+        size: 4,
+        bookingDuration: 90,
+        playAt: '2026-12-01T17:00:00.000Z' // Dec 1 9:00 AM PST (already ended)
+      }],
+      ['poll_multi_resolved', {
+        remoteJid: 'chat@g.us',
+        title: 'Multi Resolved',
+        type: 'multi_time',
+        status: 'resolved',
+        bookingDuration: 60,
+        timeSlots: [
+          { status: 'resolved', timeDisplay: '5:00 PM', playAtMs: new Date('2026-12-01T17:00:00-08:00').getTime(), size: 4 },
+          { status: 'stopped', timeDisplay: '6:00 PM', playAtMs: new Date('2026-12-01T18:00:00-08:00').getTime(), size: 4 }
+        ]
+      }]
+    ]);
+
+    const resolvedWindows = weather.extractPollPlayWindows(resolvedPolls, 'chat@g.us', {
+      nowMs: new Date('2026-12-01T16:30:00-08:00').getTime()
+    });
+    assert.equal(resolvedWindows.length, 2);
+    assert.equal(resolvedWindows[0].shortTimeLabel, '5:00 PM');
+    assert.equal(resolvedWindows[1].pollId, 'poll_resolved_upcoming');
   });
 
   it('flags WET COURT RISK when prior hours had rain even if play hour is dry', () => {
