@@ -249,7 +249,7 @@ describe('weather hourly infographic & poll integration', () => {
       'poll_png',
       {
         remoteJid: 'chat@g.us',
-        title: 'Singles & Doubles',
+        title: '🎾 Singles & Doubles',
         status: 'active',
         size: 8,
         bookingDuration: 90,
@@ -262,14 +262,26 @@ describe('weather hourly infographic & poll integration', () => {
       nowMs: new Date('2026-12-01T14:00:00-08:00').getTime()
     });
 
+    assert.equal(weather.BUNDLED_FONT_FILES.length, 4);
+
     const { svg } = weather.renderWeatherInfographic(view, { returnSvg: true });
     assert.match(svg, /Singles &amp; Doubles/);
+    assert.doesNotMatch(svg, /🎾/);
     assert.match(svg, /55°/);
 
-    const png = weather.renderWeatherInfographic(view);
+    const png = weather.renderWeatherInfographic(view, { loadSystemFonts: false });
     assert.equal(Buffer.isBuffer(png), true);
     assert.equal(png.slice(0, 4).toString('hex'), '89504e47');
     assert.ok(png.length > 10000);
+
+    const noFontPng = weather.renderWeatherInfographic(view, {
+      loadSystemFonts: false,
+      fontFiles: []
+    });
+    assert.ok(
+      png.length > noFontPng.length + 25000,
+      `expected bundled fonts to render text (${png.length} vs ${noFontPng.length} bytes)`
+    );
   });
 
   it('!weather command returns { image, caption } and get_weather tool sends infographic to sock', async () => {
