@@ -89,12 +89,14 @@ describe('weather hourly infographic & poll integration', () => {
     assert.deepEqual(weather.parseWeatherQuery('', now), {
       location: null,
       targetDateKey: null,
-      dayQueryLabel: null
+      dayQueryLabel: null,
+      timeRange: null
     });
 
     const tom = weather.parseWeatherQuery('tomorrow Sunnyvale', now);
     assert.equal(tom.location, 'Sunnyvale');
     assert.equal(tom.targetDateKey, '2026-12-02');
+    assert.equal(tom.timeRange, null);
 
     const fri = weather.parseWeatherQuery('Friday', now);
     assert.equal(fri.location, null);
@@ -103,6 +105,33 @@ describe('weather hourly infographic & poll integration', () => {
     const sunValley = weather.parseWeatherQuery('Sun Valley', now);
     assert.equal(sunValley.location, 'Sun Valley');
     assert.equal(sunValley.targetDateKey, null);
+
+    const range1 = weather.parseWeatherQuery('tomorrow 6-8pm Sunnyvale', now);
+    assert.equal(range1.location, 'Sunnyvale');
+    assert.equal(range1.targetDateKey, '2026-12-02');
+    assert.equal(range1.timeRange.startHourDecimal, 18);
+    assert.equal(range1.timeRange.endHourDecimal, 20);
+    assert.equal(range1.timeRange.label, '6:00 PM – 8:00 PM');
+
+    const range2 = weather.parseWeatherQuery('11-1pm Toronto', now);
+    assert.equal(range2.location, 'Toronto');
+    assert.equal(range2.timeRange.startHourDecimal, 11);
+    assert.equal(range2.timeRange.endHourDecimal, 13);
+
+    const range3 = weather.parseWeatherQuery('between 8:30am and 10:30am 12/05', now);
+    assert.equal(range3.targetDateKey, '2026-12-05');
+    assert.equal(range3.location, null);
+    assert.equal(range3.timeRange.startHourDecimal, 8.5);
+    assert.equal(range3.timeRange.endHourDecimal, 10.5);
+
+    const range4 = weather.parseWeatherQuery('18:00-20:00', now);
+    assert.equal(range4.timeRange.startHourDecimal, 18);
+    assert.equal(range4.timeRange.endHourDecimal, 20);
+
+    const single = weather.parseWeatherQuery('7pm', now);
+    assert.equal(single.timeRange.startHourDecimal, 19);
+    assert.equal(single.timeRange.endHourDecimal, 20.5);
+    assert.equal(single.timeRange.isSingleTime, true);
   });
 
   it('getForecast requests °F, mph, inches, and 7-day hourly data from Open-Meteo', async () => {
@@ -251,6 +280,112 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(resolvedWindows[1].pollId, 'poll_resolved_upcoming');
   });
 
+  it('picks upcoming uncreated play windows from recurringPolls (respecting skips, pauses, multi-time, and posted instances)', () => {
+    const nowMs = new Date('2026-12-01T18:00:00-08:00').getTime(); // Tue Dec 1, 2026 6:00 PM PST
+    const activePolls = new Map([
+      ['p_tue', {
+        remoteJid: 'chat@g.us',
+        scheduleId: 'rec_weeknights',
+        title: 'Weeknight Doubles',
+        status: 'resolved',
+        size: 8,
+        bookingDuration: 90,
+        playAt: '2026-12-02T03:00:00.000Z' // Tue Dec 1 7:00 PM PST (already created & resolved)
+      }]
+    ]);
+    const recurringPolls = new Map([
+      ['rec_weeknights', {
+        id: 'rec_weeknights',
+        remoteJid: 'chat@g.us',
+        title: 'Weeknight Doubles',
+        size: 8,
+        matchHour: 19,
+        matchMinute: 0,
+        bookingDuration: 90,
+        daysList: [1, 2, 3, 4, 5], // Mon-Fri
+        enabled: true,
+        skippedMatchDates: ['2026-12-03'], // Skip Thu Dec 3
+        postedMatchDates: ['2026-12-01']
+      }],
+      ['rec_weekend_multi', {
+        id: 'rec_weekend_multi',
+        remoteJid: 'chat@g.us',
+        title: 'Weekend Sessions',
+        type: 'multi_time',
+        isMultiTime: true,
+        bookingDuration: 60,
+        daysList: [0, 6], // Sun, Sat
+        enabled: false,
+        pausedUntil: '2026-12-05', // Resumes Sat Dec 5
+        timeSlots: [
+          { dayWord: 'Saturday', hour: 8, minute: 30, timeDisplay: '8:30 AM', size: 4 },
+          { dayWord: 'Sunday', hour: 16, minute: 0, timeDisplay: '4:00 PM', size: 8 }
+        ]
+      }],
+      ['rec_paused_forever', {
+        id: 'rec_paused_forever',
+        remoteJid: 'chat@g.us',
+        title: 'Paused Poll',
+        size: 4,
+        matchHour: 12,
+        matchMinute: 0,
+        daysList: [3],
+        enabled: false
+      }],
+      ['rec_onetime_future', {
+        id: 'rec_onetime_future',
+        remoteJid: 'chat@g.us',
+        title: 'Friday Night Lights',
+        oneTime: true,
+        targetMatchDateKey: '2026-12-04',
+        size: 12,
+        matchHour: 20,
+        matchMinute: 0,
+        bookingDuration: 90,
+        daysList: [5],
+        enabled: true
+      }]
+    ]);
+
+    const forecast = createMockForecast();
+    const wedView = weather.buildHourlyWeatherView(forecast, {
+      activePolls,
+      recurringPolls,
+      chatId: 'chat@g.us',
+      targetDateKey: '2026-12-02', // Wed Dec 2 (instance not created yet)
+      nowMs
+    });
+    assert.equal(wedView.pollWindows.length, 1);
+    assert.equal(wedView.pollWindows[0].isRecurringUpcoming, true);
+    assert.equal(wedView.pollWindows[0].shortTimeLabel, '7:00 PM');
+    const { svg: wedSvg } = weather.renderWeatherInfographic(wedView, { returnSvg: true });
+    assert.match(wedSvg, /UPCOMING POLL: Weeknight Doubles/);
+
+    const allWindows = weather.extractPollPlayWindows(activePolls, 'chat@g.us', {
+      recurringPolls,
+      nowMs,
+      forecastDateKeys: ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06', '2026-12-07']
+    });
+    // Expect:
+    // - Tue 12/01 7pm (concrete resolved poll from activePolls, not duplicated)
+    // - Wed 12/02 7pm (rec_weeknights)
+    // - Thu 12/03 skipped
+    // - Fri 12/04 7pm (rec_weeknights) + Fri 12/04 8pm (rec_onetime_future)
+    // - Sat 12/05 8:30am (rec_weekend_multi Saturday slot only; Sunday 4pm filtered out on Sat)
+    // - Sun 12/06 4:00pm (rec_weekend_multi Sunday slot only)
+    // - Mon 12/07 7pm (rec_weeknights)
+    const summaryKeys = allWindows.map((w) => `${w.dateKey}@${w.shortTimeLabel}:${w.isRecurringUpcoming ? 'rec' : 'live'}`);
+    assert.deepEqual(summaryKeys, [
+      '2026-12-01@7:00 PM:live',
+      '2026-12-02@7:00 PM:rec',
+      '2026-12-04@7:00 PM:rec',
+      '2026-12-04@8:00 PM:rec',
+      '2026-12-05@8:30 AM:rec',
+      '2026-12-06@4:00 PM:rec',
+      '2026-12-07@7:00 PM:rec'
+    ]);
+  });
+
   it('flags WET COURT RISK when prior hours had rain even if play hour is dry', () => {
     const forecast = createMockForecast({
       hourlyOverrides: {
@@ -322,6 +457,116 @@ describe('weather hourly infographic & poll integration', () => {
     );
   });
 
+  it('supports explicit time range in buildHourlyWeatherView and infographic rendering', () => {
+    const forecast = createMockForecast({
+      hourlyOverrides: {
+        8: { temp: 49, rainChance: 30, windMph: 10, gustMph: 16 },
+        9: { temp: 52, rainChance: 25, windMph: 12, gustMph: 18 },
+        19: { temp: 60, rainChance: 0, windMph: 4, gustMph: 6 }
+      }
+    });
+    const parsed = weather.parseWeatherQuery('8am-10am', new Date('2026-12-01T07:00:00-08:00'));
+    const view = weather.buildHourlyWeatherView(forecast, {
+      timeRange: parsed.timeRange,
+      nowMs: new Date('2026-12-01T07:00:00-08:00').getTime()
+    });
+
+    assert.equal(view.pollWindows.length, 1);
+    assert.equal(view.pollWindows[0].isCustomTimeRange, true);
+    assert.deepEqual(view.hours.filter((h) => h.inPlayWindow).map((h) => h.hour), [8, 9]);
+    assert.equal(view.summary.minTemp, 49);
+    assert.equal(view.summary.maxTemp, 52);
+    assert.equal(view.summary.maxRainChance, 30);
+
+    const { svg } = weather.renderWeatherInfographic(view, { returnSvg: true });
+    assert.match(svg, /WINDOW TEMP/);
+    assert.match(svg, /TIME WINDOW: 8:00 AM – 10:00 AM/);
+  });
+
+  it('shows remaining hours today through 10pm when no play windows remain today, rolling after 10pm', () => {
+    const forecast = createMockForecast({
+      hourlyOverrides: {
+        18: { temp: 60, rainChance: 5, windMph: 6, gustMph: 10 },
+        19: { temp: 57, rainChance: 5, windMph: 5, gustMph: 9 },
+        20: { temp: 54, rainChance: 10, windMph: 4, gustMph: 8 },
+        21: { temp: 52, rainChance: 10, windMph: 4, gustMph: 7 },
+        22: { temp: 50, rainChance: 15, windMph: 3, gustMph: 6 }
+      }
+    });
+
+    // Today had a morning poll (already ended), tomorrow (Wed Dec 2) has a recurring 7pm poll
+    const activePolls = new Map([[
+      'p_morning_done',
+      {
+        remoteJid: 'chat@g.us',
+        title: 'Morning Singles',
+        status: 'resolved',
+        bookingDuration: 90,
+        playAt: '2026-12-01T09:00:00-08:00'
+      }
+    ]]);
+    const recurringPolls = new Map([[
+      'rec_wed',
+      {
+        id: 'rec_wed',
+        remoteJid: 'chat@g.us',
+        title: 'Wednesday Night Hit',
+        size: 8,
+        matchHour: 19,
+        matchMinute: 0,
+        bookingDuration: 90,
+        daysList: [3], // Wednesday
+        enabled: true
+      }
+    ]]);
+
+    // At 6:28 PM with no play windows remaining today -> stay on today, show 6pm..10pm
+    const eveningView = weather.buildHourlyWeatherView(forecast, {
+      activePolls,
+      recurringPolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T18:28:00-08:00').getTime()
+    });
+    assert.equal(eveningView.targetDateKey, '2026-12-01');
+    assert.equal(eveningView.pollWindows.length, 0);
+    assert.deepEqual(eveningView.hours.map((h) => h.hour), [18, 19, 20, 21, 22]);
+    assert.equal(eveningView.otherPollWindows.length, 1);
+    assert.equal(eveningView.otherPollWindows[0].dateKey, '2026-12-02');
+    const { svg: eveningSvg } = weather.renderWeatherInfographic(eveningView, { returnSvg: true });
+    assert.match(eveningSvg, /Next poll: Wed 7:00 PM/);
+    assert.match(eveningSvg, /10p/);
+
+    // If today DOES have a remaining 8pm poll at 6:28pm -> still picks today and highlights it
+    const withTonightPoll = new Map(activePolls);
+    withTonightPoll.set('p_tonight', {
+      remoteJid: 'chat@g.us',
+      title: 'Tonight 8pm Hit',
+      status: 'active',
+      bookingDuration: 90,
+      playAt: '2026-12-01T20:00:00-08:00'
+    });
+    const tonightView = weather.buildHourlyWeatherView(forecast, {
+      activePolls: withTonightPoll,
+      recurringPolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T18:28:00-08:00').getTime()
+    });
+    assert.equal(tonightView.targetDateKey, '2026-12-01');
+    assert.equal(tonightView.pollWindows.length, 1);
+    assert.equal(tonightView.pollWindows[0].shortTimeLabel, '8:00 PM');
+
+    // After 10pm (e.g. 10:15 PM) with no play windows remaining today -> rolls to upcoming poll day
+    const lateView = weather.buildHourlyWeatherView(forecast, {
+      activePolls,
+      recurringPolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T22:15:00-08:00').getTime()
+    });
+    assert.equal(lateView.targetDateKey, '2026-12-02');
+    assert.equal(lateView.pollWindows.length, 1);
+    assert.equal(lateView.pollWindows[0].shortTimeLabel, '7:00 PM');
+  });
+
   it('!weather command returns { image, caption } and get_weather tool sends infographic to sock', async () => {
     global.fetch = async (url) => {
       if (url.includes('geocoding-api.open-meteo.com')) {
@@ -388,6 +633,18 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(Buffer.isBuffer(pollCmdRes.image), true);
     assert.equal(pollCmdRes.caption, undefined);
 
+    const recurringContext = {
+      ...dummyContext,
+      recurringPolls: new Map([
+        ['rec_1', { id: 'rec_1', remoteJid: 'chat@g.us', title: 'Tomorrow Hit', size: 8, matchHour: 19, matchMinute: 0, bookingDuration: 90, daysList: [0, 1, 2, 3, 4, 5, 6], enabled: true }]
+      ])
+    };
+    const recCmdRes = await routeCommand(null, '!weather tomorrow', 'chat@g.us', 'Alice', {}, recurringContext);
+    assert.equal(Buffer.isBuffer(recCmdRes.image), true);
+
+    const rangeCmdRes = await routeCommand(null, '!weather 6pm-8pm San Jose, CA', 'chat@g.us', 'Alice', {}, pollContext);
+    assert.equal(Buffer.isBuffer(rangeCmdRes.image), true);
+
     const sent = [];
     const mockSock = {
       sendMessage: async (jid, payload) => {
@@ -408,5 +665,13 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(Buffer.isBuffer(sent[0].payload.image), true);
     assert.equal(sent[0].payload.caption, undefined);
     assert.match(toolRes, /Hourly weather infographic image has been sent/);
+
+    const toolRangeRes = await executeTool(
+      mockSock, 'chat@g.us', 'Alice',
+      { name: 'get_weather', input: { location: 'San Jose, CA', time_range: '8am-10am' } },
+      { key: { remoteJid: 'chat@g.us', participant: 'alice@s.whatsapp.net' } }, dummyContext
+    );
+    assert.equal(sent.length, 2);
+    assert.match(toolRangeRes, /Hourly weather infographic image has been sent/);
   });
 });
