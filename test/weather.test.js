@@ -218,6 +218,7 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(view.verdict.label, 'GOOD FOR TENNIS');
     const playHours = view.hours.filter((h) => h.inPlayWindow).map((h) => h.hour);
     assert.deepEqual(playHours, [19, 20]);
+    assert.deepEqual(view.hours.map((h) => h.hour), [17, 18, 19, 20, 21, 22]);
 
     // Multi-time poll on same day
     const multiPolls = new Map([
@@ -441,6 +442,10 @@ describe('weather hourly infographic & poll integration', () => {
     assert.match(svg, /Singles &amp; Doubles/);
     assert.doesNotMatch(svg, /🎾/);
     assert.match(svg, /55°/);
+    assert.match(svg, /font-size="24"/);
+    assert.match(svg, /font-size="26"/);
+    assert.match(svg, /font-size="31"/);
+    assert.match(svg, /font-size="21"/);
 
     const png = weather.renderWeatherInfographic(view, { loadSystemFonts: false });
     assert.equal(Buffer.isBuffer(png), true);
@@ -473,6 +478,7 @@ describe('weather hourly infographic & poll integration', () => {
 
     assert.equal(view.pollWindows.length, 1);
     assert.equal(view.pollWindows[0].isCustomTimeRange, true);
+    assert.deepEqual(view.hours.map((h) => h.hour), [6, 7, 8, 9, 10, 11]);
     assert.deepEqual(view.hours.filter((h) => h.inPlayWindow).map((h) => h.hour), [8, 9]);
     assert.equal(view.summary.minTemp, 49);
     assert.equal(view.summary.maxTemp, 52);
@@ -481,6 +487,46 @@ describe('weather hourly infographic & poll integration', () => {
     const { svg } = weather.renderWeatherInfographic(view, { returnSvg: true });
     assert.match(svg, /WINDOW TEMP/);
     assert.match(svg, /TIME WINDOW: 8:00 AM – 10:00 AM/);
+  });
+
+  it('limits chart range to 2h before first play window and 2h after last play window', () => {
+    const forecast = createMockForecast();
+    const eveningPolls = new Map([[
+      'p_8pm',
+      { remoteJid: 'chat@g.us', title: '8pm Courts', status: 'active', bookingDuration: 90, playAt: '2026-12-01T20:00:00-08:00' }
+    ]]);
+    const eveningView = weather.buildHourlyWeatherView(forecast, {
+      activePolls: eveningPolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T14:00:00-08:00').getTime()
+    });
+    assert.deepEqual(eveningView.hours.map((h) => h.hour), [18, 19, 20, 21, 22, 23]);
+
+    // Multi-window span (9:00 AM – 10:00 AM and 5:00 PM – 6:30 PM) -> 7:00 AM through 8:30 PM (7..20 = 14 cols)
+    const dualPolls = new Map([[
+      'p_dual',
+      {
+        remoteJid: 'chat@g.us',
+        title: 'Dual Sessions',
+        type: 'multi_time',
+        status: 'active',
+        bookingDuration: 60,
+        timeSlots: [
+          { status: 'active', timeDisplay: '9:00 AM', playAtMs: new Date('2026-12-01T09:00:00-08:00').getTime(), size: 4 },
+          { status: 'active', timeDisplay: '5:00 PM', playAtMs: new Date('2026-12-01T17:00:00-08:00').getTime(), size: 4 }
+        ]
+      }
+    ]]);
+    const dualView = weather.buildHourlyWeatherView(forecast, {
+      activePolls: dualPolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T07:00:00-08:00').getTime()
+    });
+    assert.deepEqual(dualView.hours.map((h) => h.hour), [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    const { svg: dualSvg } = weather.renderWeatherInfographic(dualView, { returnSvg: true });
+    assert.match(dualSvg, /font-size="20"/);
+    const dualPng = weather.renderWeatherInfographic(dualView, { loadSystemFonts: false });
+    assert.equal(dualPng.slice(0, 4).toString('hex'), '89504e47');
   });
 
   it('shows remaining hours today through 10pm when no play windows remain today, rolling after 10pm', () => {
