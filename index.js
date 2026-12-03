@@ -77,6 +77,7 @@ const playerActivity = require('./lib/playerActivity');
 const groupSync = require('./lib/groupSync');
 const anthropic = require('./lib/anthropic');
 const pollTime = require('./lib/pollTime');
+const weather = require('./lib/weather');
 const { parseLineup } = require('./lib/lineupParser');
 const { resolvePlayDateTime, getSanJoseNow, getSanJoseParts } = pollTime;
 const { normalizeCommandDashes } = require('./lib/textNormalize');
@@ -1060,6 +1061,9 @@ if (require.main === module) {
       pollCommands.checkAndSendPollReminders(botSock, getPollContext());
       pollCommands.checkCourtReleases(botSock, getPollContext());
       pollCommands.checkPendingLineupGenerations(botSock, getPollContext());
+      weather.checkAndSendPollWeatherAlerts(botSock, getPollContext()).catch((err) => {
+        console.error('[weather-alert] Error in sweep:', err.message);
+      });
     }
   }, POLL_REMINDER_CHECK_INTERVAL_MS);
 

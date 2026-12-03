@@ -2,6 +2,7 @@ const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const weather = require('../lib/weather');
 const { routeCommand, executeTool } = require('../lib/commands/index');
+const groupsConfig = require('../lib/groupsConfig');
 
 function createMockForecast({
   date = '2026-12-01',
@@ -82,6 +83,7 @@ describe('weather hourly infographic & poll integration', () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+    if (weather._weatherAlertCache) weather._weatherAlertCache.clear();
   });
 
   it('parseWeatherQuery separates day/date queries from city names without mangling Sun Valley', () => {
@@ -489,6 +491,21 @@ describe('weather hourly infographic & poll integration', () => {
     assert.match(svg, /TIME WINDOW: 8:00 AM – 10:00 AM/);
   });
 
+  it('handles partial-day hourly arrays starting mid-day (e.g. hours 8..23) without returning an empty graph', () => {
+    const full = createMockForecast();
+    const partial = {
+      ...full,
+      hourly: full.hourly.filter((h) => h.date !== '2026-12-01' || h.hour >= 8)
+    };
+    const parsed = weather.parseWeatherQuery('7pm', new Date('2026-12-01T14:27:00-08:00'));
+    const view = weather.buildHourlyWeatherView(partial, {
+      timeRange: parsed.timeRange,
+      nowMs: new Date('2026-12-01T14:27:00-08:00').getTime()
+    });
+    assert.deepEqual(view.hours.map((h) => h.hour), [17, 18, 19, 20, 21, 22]);
+    assert.deepEqual(view.hours.filter((h) => h.inPlayWindow).map((h) => h.hour), [19, 20]);
+  });
+
   it('limits chart range to 2h before first play window and 2h after last play window', () => {
     const forecast = createMockForecast();
     const eveningPolls = new Map([[
@@ -719,5 +736,370 @@ describe('weather hourly infographic & poll integration', () => {
     );
     assert.equal(sent.length, 2);
     assert.match(toolRangeRes, /Hourly weather infographic image has been sent/);
+  });
+
+  it('parseWeatherQuery recognizes best/weekend window finder queries', () => {
+    const now = new Date('2026-12-01T14:00:00-08:00');
+    const b1 = weather.parseWeatherQuery('best', now);
+    assert.equal(b1.isBestWindows, true);
+    assert.equal(b1.bestScope, 'upcoming');
+    assert.equal(b1.location, null);
+
+    const b2 = weather.parseWeatherQuery('weekend', now);
+    assert.equal(b2.isBestWindows, true);
+    assert.equal(b2.bestScope, 'weekend');
+
+    const b3 = weather.parseWeatherQuery('best Friday Sunnyvale', now);
+    assert.equal(b3.isBestWindows, true);
+    assert.equal(b3.bestScope, 'day');
+    assert.equal(b3.targetDateKey, '2026-12-04');
+    assert.equal(b3.location, 'Sunnyvale');
+  });
+
+  it('getAirQuality attaches hourly us_aqi and getForecast exposes tennis fields', async () => {
+    global.fetch = async (url) => {
+      if (url.includes('geocoding-api.open-meteo.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            results: [{ latitude: 37.3382, longitude: -121.8863, name: 'San Jose', admin1: 'California', country: 'United States', timezone: 'America/Los_Angeles' }]
+          })
+        };
+      }
+      if (url.includes('air-quality-api.open-meteo.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            hourly: {
+              time: ['2026-12-01T17:00', '2026-12-01T18:00'],
+              us_aqi: [45, 112]
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          timezone: 'America/Los_Angeles',
+          daily: {
+            time: ['2026-12-01'],
+            temperature_2m_max: [65],
+            temperature_2m_min: [48],
+            precipitation_probability_max: [10],
+            weather_code: [1],
+            sunrise: ['2026-12-01T07:04'],
+            sunset: ['2026-12-01T16:51']
+          },
+          hourly: {
+            time: ['2026-12-01T17:00', '2026-12-01T18:00'],
+            temperature_2m: [58, 55],
+            apparent_temperature: [56, 53],
+            precipitation_probability: [5, 10],
+            precipitation: [0, 0],
+            wind_speed_10m: [7, 5],
+            wind_gusts_10m: [12, 9],
+            wind_direction_10m: [315, 270],
+            dew_point_2m: [50, 52.5],
+            relative_humidity_2m: [75, 92],
+            uv_index: [1.2, 0],
+            shortwave_radiation: [120, 0],
+            weather_code: [1, 1],
+            cloud_cover: [10, 10]
+          }
+        })
+      };
+    };
+
+    const forecast = await weather.getForecast('San Jose, CA');
+    assert.equal(forecast.hourly[0].windDirDeg, 315);
+    assert.equal(forecast.hourly[0].windDirLabel, 'NW');
+    assert.equal(forecast.hourly[1].windDirLabel, 'W');
+    assert.equal(forecast.hourly[1].dewPoint, 52.5);
+    assert.equal(forecast.hourly[1].solarWm2, 0);
+
+    const aqiMap = await weather.getAirQuality(forecast);
+    weather.attachAirQualityToForecast(forecast, aqiMap);
+    assert.equal(forecast.hourly[0].aqi, 45);
+    assert.equal(forecast.hourly[1].aqi, 112);
+  });
+
+  it('detects dew slickness, solar court drying, AQI verdict, UV/lights/cold tips', () => {
+    // 1. Evening dew risk + lights needed
+    const dewForecast = createMockForecast({
+      hourlyOverrides: {
+        19: { temp: 52, dewPoint: 50, humidity: 93, solarWm2: 0, windMph: 4, windDirDeg: 300, windDirLabel: 'NW', aqi: 42 },
+        20: { temp: 50, dewPoint: 48.5, humidity: 94, solarWm2: 0, windMph: 3, windDirDeg: 280, windDirLabel: 'W', aqi: 45 }
+      }
+    });
+    const dewPolls = new Map([['p_dew', { remoteJid: 'c@g.us', title: 'Dew Night', status: 'active', bookingDuration: 90, playAt: '2026-12-01T19:00:00-08:00' }]]);
+    const dewView = weather.buildHourlyWeatherView(dewForecast, {
+      activePolls: dewPolls,
+      chatId: 'c@g.us',
+      nowMs: new Date('2026-12-01T15:00:00-08:00').getTime()
+    });
+    assert.equal(dewView.summary.dewRisk, true);
+    assert.equal(dewView.verdict.label, 'SLIPPERY / DEW RISK');
+    assert.equal(dewView.summary.lightsNeeded, true);
+    assert.equal(dewView.summary.dominantWindDir, 'W');
+    assert.ok(dewView.summary.tennisTips.some((t) => /Dew Slick Risk/.test(t.label)));
+    assert.ok(dewView.summary.tennisTips.some((t) => /Court lights needed/.test(t.label)));
+
+    // 2. Morning rain dried by midday sunshine & breeze before 3pm play
+    const dryForecast = createMockForecast({
+      hourlyOverrides: {
+        7: { precipIn: 0.04, rainChance: 60, solarWm2: 60, windMph: 8 },
+        10: { temp: 64, dewPoint: 45, solarWm2: 480, windMph: 10 },
+        11: { temp: 67, dewPoint: 46, solarWm2: 560, windMph: 11 },
+        12: { temp: 69, dewPoint: 46, solarWm2: 580, windMph: 11 },
+        13: { temp: 70, dewPoint: 47, solarWm2: 520, windMph: 10 },
+        14: { temp: 70, dewPoint: 47, solarWm2: 400, windMph: 9 },
+        15: { temp: 68, dewPoint: 47, solarWm2: 320, windMph: 8, uvIndex: 6.5, aqi: 160 }
+      }
+    });
+    const aftPolls = new Map([['p_aft', { remoteJid: 'c@g.us', title: 'Afternoon Match', status: 'active', bookingDuration: 90, playAt: '2026-12-01T15:00:00-08:00' }]]);
+    const aftView = weather.buildHourlyWeatherView(dryForecast, {
+      activePolls: aftPolls,
+      chatId: 'c@g.us',
+      nowMs: new Date('2026-12-01T11:00:00-08:00').getTime()
+    });
+    assert.equal(aftView.summary.wetCourtRisk, false);
+    assert.ok(aftView.summary.driedBeforePlayText);
+    assert.equal(aftView.verdict.label, 'POOR AIR QUALITY');
+    assert.equal(aftView.summary.maxAqi, 160);
+    assert.equal(aftView.summary.maxUv, 6.5);
+  });
+
+  it('findBestPlayWindows ranks calm dry windows above rainy windows and routes !weather best / tool', async () => {
+    const forecast = createMockForecast({
+      hourlyOverrides: {
+        9: { temp: 68, rainChance: 5, windMph: 5, gustMph: 8, windDirDeg: 315, windDirLabel: 'NW', solarWm2: 420 },
+        10: { temp: 70, rainChance: 5, windMph: 6, gustMph: 9, windDirDeg: 315, windDirLabel: 'NW', solarWm2: 480 },
+        15: { temp: 58, rainChance: 70, precipIn: 0.08, windMph: 18, gustMph: 26, windDirDeg: 180, windDirLabel: 'S', solarWm2: 120 },
+        16: { temp: 57, rainChance: 65, precipIn: 0.06, windMph: 17, gustMph: 25, windDirDeg: 180, windDirLabel: 'S', solarWm2: 80 }
+      }
+    });
+    const best = weather.findBestPlayWindows(forecast, {
+      targetDateKey: '2026-12-01',
+      bestScope: 'day',
+      nowMs: new Date('2026-12-01T07:00:00-08:00').getTime()
+    });
+    assert.ok(best.windows.length >= 2);
+    assert.equal(best.windows[0].rank, 1);
+    assert.ok(best.windows[0].score > best.windows[best.windows.length - 1].score);
+    assert.ok(best.windows[0].startHour >= 8 && best.windows[0].startHour <= 11);
+
+    const { svg } = weather.renderBestWindowsInfographic(best, { returnSvg: true });
+    assert.match(svg, /#1/);
+    assert.match(svg, /IDEAL|GOOD/);
+    const png = weather.renderBestWindowsInfographic(best, { loadSystemFonts: false });
+    assert.equal(png.slice(0, 4).toString('hex'), '89504e47');
+
+    global.fetch = async (url) => {
+      if (url.includes('geocoding-api.open-meteo.com')) {
+        return { ok: true, json: async () => ({ results: [{ latitude: 37.3382, longitude: -121.8863, name: 'San Jose', admin1: 'California', country: 'United States', timezone: 'America/Los_Angeles' }] }) };
+      }
+      if (url.includes('air-quality-api.open-meteo.com')) {
+        return { ok: true, json: async () => ({ hourly: { time: [], us_aqi: [] } }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          timezone: 'America/Los_Angeles',
+          daily: {
+            time: ['2026-12-05', '2026-12-06'],
+            temperature_2m_max: [68, 70],
+            temperature_2m_min: [48, 50],
+            precipitation_probability_max: [5, 10],
+            weather_code: [0, 1],
+            sunrise: ['2026-12-05T07:08', '2026-12-06T07:09'],
+            sunset: ['2026-12-05T16:51', '2026-12-06T16:51']
+          },
+          hourly: ['2026-12-05', '2026-12-06'].reduce((acc, d) => {
+            for (let h = 0; h < 24; h++) {
+              acc.time.push(`${d}T${String(h).padStart(2, '0')}:00`);
+              acc.temperature_2m.push(68);
+              acc.apparent_temperature.push(67);
+              acc.precipitation_probability.push(5);
+              acc.precipitation.push(0);
+              acc.wind_speed_10m.push(5);
+              acc.wind_gusts_10m.push(8);
+              acc.weather_code.push(1);
+              acc.cloud_cover.push(10);
+            }
+            return acc;
+          }, { time: [], temperature_2m: [], apparent_temperature: [], precipitation_probability: [], precipitation: [], wind_speed_10m: [], wind_gusts_10m: [], weather_code: [], cloud_cover: [] })
+        })
+      };
+    };
+
+    const sent = [];
+    const mockSock = { sendMessage: async (jid, payload) => { sent.push({ jid, payload }); return { key: { id: 'b1' } }; } };
+    const toolBest = await executeTool(
+      mockSock, 'chat@g.us', 'Alice',
+      { name: 'get_weather', input: { location: 'San Jose, CA', mode: 'best', day: 'weekend' } },
+      { key: { remoteJid: 'chat@g.us', participant: 'alice@s.whatsapp.net' } },
+      { activePolls: new Map(), recurringPolls: new Map() }
+    );
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].payload.image.slice(0, 4).toString('hex'), '89504e47');
+    assert.match(toolBest, /Best play windows infographic image has been sent/);
+  });
+
+  it('handles !weatheralerts command status/toggle and proactive checkAndSendPollWeatherAlerts', async () => {
+    const origGetGroupConfig = groupsConfig.getGroupConfig;
+    const origUpdateGroupConfig = groupsConfig.updateGroupConfig;
+    const origIsInQuietHours = groupsConfig.isInQuietHours;
+
+    const groupStore = {
+      'group1@g.us': { jid: 'group1@g.us', name: 'Test Tennis', weatherLocation: 'Sunnyvale, CA', weatherAlerts: true }
+    };
+
+    groupsConfig.getGroupConfig = (jid) => groupStore[jid] || null;
+    groupsConfig.updateGroupConfig = (jid, upd) => {
+      groupStore[jid] = { ...groupStore[jid], ...upd };
+      return groupStore[jid];
+    };
+    groupsConfig.isInQuietHours = () => false;
+
+    try {
+      assert.equal(groupsConfig.getWeatherLocation('group1@g.us'), 'Sunnyvale, CA');
+      assert.equal(groupsConfig.isWeatherAlertsEnabled('group1@g.us'), true);
+
+      const adminSock = {
+        groupMetadata: async () => ({
+          participants: [{ id: 'admin@s.whatsapp.net', admin: 'admin' }, { id: 'member@s.whatsapp.net', admin: null }]
+        })
+      };
+      const dummyCtx = { activePolls: new Map(), recurringPolls: new Map() };
+
+      const statusMsg = await routeCommand(adminSock, '!weatheralerts status', 'group1@g.us', 'Bob', { key: { participant: 'member@s.whatsapp.net' } }, dummyCtx);
+      assert.match(statusMsg, /Enabled ✅/);
+      assert.match(statusMsg, /Sunnyvale, CA/);
+
+      const deniedMsg = await routeCommand(adminSock, '!weatheralerts off', 'group1@g.us', 'Bob', { key: { participant: 'member@s.whatsapp.net' } }, dummyCtx);
+      assert.match(deniedMsg, /Only group admins/);
+
+      const offMsg = await routeCommand(adminSock, '!weatheralerts off', 'group1@g.us', 'Admin', { key: { participant: 'admin@s.whatsapp.net' } }, dummyCtx);
+      assert.match(offMsg, /paused/);
+      assert.equal(groupsConfig.isWeatherAlertsEnabled('group1@g.us'), false);
+
+      const onMsg = await routeCommand(adminSock, '!weatheralerts on', 'group1@g.us', 'Admin', { key: { participant: 'admin@s.whatsapp.net' } }, dummyCtx);
+      assert.match(onMsg, /enabled/);
+      assert.equal(groupsConfig.isWeatherAlertsEnabled('group1@g.us'), true);
+
+      let rainChancePlay = 45;
+      let precipPlay = 0.02;
+      global.fetch = async (url) => {
+        if (url.includes('geocoding-api.open-meteo.com')) {
+          return { ok: true, json: async () => ({ results: [{ latitude: 37.3688, longitude: -122.0363, name: 'Sunnyvale', admin1: 'California', country: 'United States', timezone: 'America/Los_Angeles' }] }) };
+        }
+        if (url.includes('air-quality-api.open-meteo.com')) {
+          return { ok: true, json: async () => ({ hourly: { time: [], us_aqi: [] } }) };
+        }
+        const dateKey = '2026-12-01';
+        return {
+          ok: true,
+          json: async () => ({
+            timezone: 'America/Los_Angeles',
+            daily: {
+              time: [dateKey],
+              temperature_2m_max: [62],
+              temperature_2m_min: [46],
+              precipitation_probability_max: [rainChancePlay],
+              weather_code: [61],
+              sunrise: [`${dateKey}T07:04`],
+              sunset: [`${dateKey}T16:51`]
+            },
+            hourly: {
+              time: Array.from({ length: 24 }, (_, h) => `${dateKey}T${String(h).padStart(2, '0')}:00`),
+              temperature_2m: Array.from({ length: 24 }, () => 56),
+              apparent_temperature: Array.from({ length: 24 }, () => 54),
+              precipitation_probability: Array.from({ length: 24 }, (_, h) => (h >= 19 && h <= 20 ? rainChancePlay : 5)),
+              precipitation: Array.from({ length: 24 }, (_, h) => (h >= 19 && h <= 20 ? precipPlay : 0)),
+              wind_speed_10m: Array.from({ length: 24 }, () => 7),
+              wind_gusts_10m: Array.from({ length: 24 }, () => 12),
+              wind_direction_10m: Array.from({ length: 24 }, () => 270),
+              weather_code: Array.from({ length: 24 }, () => 61),
+              cloud_cover: Array.from({ length: 24 }, () => 80)
+            }
+          })
+        };
+      };
+
+      const sentAlerts = [];
+      const alertSock = { sendMessage: async (jid, payload) => { sentAlerts.push({ jid, payload }); return { key: { id: 'a1' } }; } };
+      let persisted = 0;
+      const activePolls = new Map([['poll_alert_1', {
+        remoteJid: 'group1@g.us',
+        title: 'Evening Doubles',
+        status: 'active',
+        bookingDuration: 90,
+        playAt: '2026-12-01T19:00:00-08:00'
+      }]]);
+
+      const nowMs = new Date('2026-12-01T15:00:00-08:00').getTime();
+      const r1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs, loadSystemFonts: false });
+      assert.equal(r1.alertsSent, 1);
+      assert.equal(persisted, 1);
+      assert.match(sentAlerts[0].payload.caption, /Match-Day Weather Alert/);
+      assert.match(sentAlerts[0].payload.caption, /Rain risk/);
+      assert.equal(sentAlerts[0].payload.image.slice(0, 4).toString('hex'), '89504e47');
+
+      // Cooldown dedupes same severity within 6h
+      const r2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 30 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r2.alertsSent, 0);
+
+      // Escalation to severe rain after 90m fires once more
+      rainChancePlay = 75;
+      precipPlay = 0.08;
+      const r3 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs: nowMs + 90 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r3.alertsSent, 1);
+      assert.match(sentAlerts[1].payload.caption, /Rain likely/);
+
+      // Partial improvement (still 30% RAIN RISK) does NOT trigger all-clear
+      rainChancePlay = 30;
+      precipPlay = 0;
+      const r4 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 130 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r4.alertsSent, 0);
+
+      // Full clear within 30m of previous alert (90m + 20m = 110m) is held by clearCooldownMs
+      rainChancePlay = 10;
+      precipPlay = 0;
+      const r5 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 110 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r5.alertsSent, 0);
+
+      // Full clear after 30m (90m + 35m = 125m) sends Weather Cleared notification + PNG
+      const r6 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs: nowMs + 125 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r6.alertsSent, 1);
+      assert.equal(persisted, 3);
+      assert.match(sentAlerts[2].payload.caption, /Weather Cleared — Good to Play!/);
+      assert.equal(sentAlerts[2].payload.image.slice(0, 4).toString('hex'), '89504e47');
+
+      // Subsequent sweep while still clear does NOT re-send all-clear
+      const r7 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 135 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r7.alertsSent, 0);
+
+      // If rain returns >60m after all-clear (125m + 65m = 190m, still >30m before 7pm), alert fires again
+      rainChancePlay = 60;
+      precipPlay = 0.06;
+      const r8 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 190 * 60 * 1000, loadSystemFonts: false });
+      assert.equal(r8.alertsSent, 1);
+      assert.match(sentAlerts[3].payload.caption, /Rain likely/);
+
+      // Clear poll that never received an alert sends nothing
+      const cleanPolls = new Map([['poll_clean_1', {
+        remoteJid: 'group1@g.us',
+        title: 'Afternoon Clean',
+        status: 'active',
+        bookingDuration: 90,
+        playAt: '2026-12-01T16:00:00-08:00'
+      }]]);
+      const r9 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls: cleanPolls }, { nowMs, loadSystemFonts: false });
+      assert.equal(r9.alertsSent, 0);
+    } finally {
+      groupsConfig.getGroupConfig = origGetGroupConfig;
+      groupsConfig.updateGroupConfig = origUpdateGroupConfig;
+      groupsConfig.isInQuietHours = origIsInQuietHours;
+    }
   });
 });
