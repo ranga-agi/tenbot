@@ -97,6 +97,25 @@ describe('SCVCC cancelCourtReservation & poll release failure notifications', ()
       const resAlert = await scvcc.cancelCourtReservation('195152', TEST_GROUP_JID);
       assert.equal(resAlert.success, false);
       assert.match(resAlert.message, /Unable to cancel this booking/);
+
+      // Telerik RadStyleSheetManager IE <script> alert boilerplate must be ignored
+      scvcc.authFetch = async (url, options) => {
+        if (options?.method === 'POST') {
+          return { ok: true, status: 200, text: async () => 'Reservation not found' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `
+            <html><head><script>
+              if (document.styleSheets.length > 31) alert('Error: The maximum number of style sheets on the page (31) has been reached. The browser will not load these excessive style sheets. Please consider combining external style sheets to reduce the total style sheet count.');
+            </script></head><body>Reservation no longer exists</body></html>
+          `
+        };
+      };
+      const resStylesheetHtml = await scvcc.cancelCourtReservation('195231', TEST_GROUP_JID);
+      assert.equal(resStylesheetHtml.success, false);
+      assert.doesNotMatch(resStylesheetHtml.message, /style sheets/i);
     });
 
     it('returns success: false on HTTP 500, empty POST body, or expired login redirect', async () => {
@@ -266,6 +285,7 @@ describe('SCVCC cancelCourtReservation & poll release failure notifications', ()
       assert.equal(notifications[0].chatId, TEST_GROUP_JID);
       assert.match(notifications[0].message, /Failed to auto-cancel SCVCC reservation `195152`/);
       assert.match(notifications[0].message, /cancel manually/i);
+      assert.doesNotMatch(notifications[0].message, /still appears active/i);
     });
 
     it('logs error and notifies notification list when scvcc.cancelCourtReservation throws during releaseAllCourtsForPollState and handleReleasePollCourts', async () => {
@@ -299,7 +319,9 @@ describe('SCVCC cancelCourtReservation & poll release failure notifications', ()
 
       assert.equal(notifications.length, 1);
       assert.match(notifications[0].message, /Failed to auto-cancel SCVCC reservation `195200`/);
-      assert.match(notifications[0].message, /Network timeout/);
+      assert.match(notifications[0].message, /Please cancel manually at SCVCC\./);
+      assert.doesNotMatch(notifications[0].message, /Network timeout/);
+      assert.ok(errorLogs.some((l) => l.includes('Failed to cancel SCVCC reservation 195200') && l.includes('Network timeout')));
 
       notifications.length = 0;
       const pollId = 'poll_throw_2';
@@ -324,7 +346,8 @@ describe('SCVCC cancelCourtReservation & poll release failure notifications', ()
 
       assert.equal(notifications.length, 1);
       assert.match(notifications[0].message, /Failed to auto-cancel SCVCC reservation `195201`/);
-      assert.ok(errorLogs.some((l) => l.includes('Failed to cancel SCVCC reservation 195201')));
+      assert.doesNotMatch(notifications[0].message, /Network timeout/);
+      assert.ok(errorLogs.some((l) => l.includes('Failed to cancel SCVCC reservation 195201') && l.includes('Network timeout')));
     });
   });
 });
