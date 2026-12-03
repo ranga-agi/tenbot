@@ -658,6 +658,186 @@ describe('recurringPolls', () => {
         scvcc.detectPrebookedCourt = originalDetectPrebooked;
       }
     });
+
+    it('verifies already-completed advance bookings during twice-daily periodic checks and re-books if cancelled by administration', async () => {
+      const scheduleId = 'sched_admin_cancel_verify';
+      const targetMatchDate = '2026-10-26'; // Monday
+      const recurringPolls = new Map();
+      const sched = {
+        id: scheduleId,
+        remoteJid: '120363402559062529@g.us',
+        matchTime: '6:30PM',
+        matchHour: 18,
+        matchMinute: 30,
+        days: 'mon',
+        daysList: [1],
+        size: '8', // 2 courts
+        enabled: true,
+        bookingStrategy: 'advanced',
+        bookingSchedule: '-7days 7:00AM',
+        postTime: '8:15PM',
+        postDaysBefore: 1,
+        advanceBookings: {
+          [targetMatchDate]: {
+            autoBookedCourts: [
+              { court: 'Court 1', time: '6:30 PM', reservationId: 'res_1', players: ['Alice', 'Bob'], duration: '90 Minutes' },
+              { court: 'Court 2', time: '6:30 PM', reservationId: 'res_2', players: ['Charlie', 'Dave'], duration: '90 Minutes' }
+            ],
+            advanceBookedCourts: [
+              { court: 'Court 1', time: '6:30 PM', reservationId: 'res_1', players: ['Alice', 'Bob'], duration: '90 Minutes' },
+              { court: 'Court 2', time: '6:30 PM', reservationId: 'res_2', players: ['Charlie', 'Dave'], duration: '90 Minutes' }
+            ],
+            prebookedCourts: [
+              { court: 'Court 1', time: '6:30 PM', player: 'Alice', fullName: 'Alice, Bob', bookingType: 'auto' },
+              { court: 'Court 2', time: '6:30 PM', player: 'Charlie', fullName: 'Charlie, Dave', bookingType: 'auto' }
+            ],
+            targetDateMDY: '10/26/2026',
+            matchTime: '6:30PM',
+            targetCourtsCount: 2,
+            firstAttemptAt: Date.now() - 86400000,
+            lastAttemptAt: Date.now() - 86400000,
+            completed: true,
+            periodicChecks: [],
+            summarySent: true
+          }
+        }
+      };
+      recurringPolls.set(scheduleId, sched);
+
+      const notificationsSent = [];
+      const sendBookingNotifications = async (_sock, remoteJid, msg) => {
+        notificationsSent.push({ remoteJid, msg });
+      };
+
+      let getBookingsCalls = 0;
+      let preBookCalls = [];
+      let liveSheetBookings = [
+        { court: 'Court 1', time: '6:30 PM', resId: 'res_1', players: ['Alice', 'Bob'], durationMins: 90 },
+        { court: 'Court 2', time: '6:30 PM', resId: 'res_2', players: ['Charlie', 'Dave'], durationMins: 90 }
+      ];
+      let replacementToBook = null;
+
+      const originalCheckAvail = scvcc.checkCourtAvailability;
+      const originalGetBookings = scvcc.getCourtBookings;
+      const originalDetectPrebooked = scvcc.detectPrebookedCourt;
+
+      try {
+        scvcc.checkCourtAvailability = async () => ({ slots: [] });
+        scvcc.getCourtBookings = async () => {
+          getBookingsCalls++;
+          return { success: true, bookings: liveSheetBookings };
+        };
+        scvcc.detectPrebookedCourt = () => null;
+
+        const preBookCourtsForMatch = async (args) => {
+          preBookCalls.push({
+            existingAdv: args.existingAdvanceBookedCourts.map((c) => c.court),
+            existingPre: args.existingPrebookedCourts.map((c) => c.court)
+          });
+          const adv = [...args.existingAdvanceBookedCourts];
+          const pre = [...args.existingPrebookedCourts];
+          if (replacementToBook) {
+            adv.push(replacementToBook);
+            pre.push({ court: replacementToBook.court, time: replacementToBook.time, player: replacementToBook.players[0] });
+          }
+          return { advanceBookedCourts: adv, prebookedCourts: pre };
+        };
+
+        // 1. Routine sweep at 8:00 AM (not a periodic slot) -> skips SCVCC check completely
+        await checkAndExecuteAdvanceBookings({
+          sock: {},
+          recurringPolls,
+          persistPolls: () => {},
+          preBookCourtsForMatch,
+          customSanJoseParts: { year: 2026, month: 9, day: 20, weekday: 'tue', hour: 8, minute: 0 },
+          sendBookingNotifications
+        });
+        assert.equal(getBookingsCalls, 0);
+        assert.equal(preBookCalls.length, 0);
+
+        // 2. 9:30 AM periodic check: both courts still booked -> verifies SCVCC, does NOT rebook or notify
+        await checkAndExecuteAdvanceBookings({
+          sock: {},
+          recurringPolls,
+          persistPolls: () => {},
+          preBookCourtsForMatch,
+          customSanJoseParts: { year: 2026, month: 9, day: 20, weekday: 'tue', hour: 9, minute: 30 },
+          sendBookingNotifications
+        });
+        assert.equal(getBookingsCalls, 1);
+        assert.equal(preBookCalls.length, 0);
+        assert.equal(sched.advanceBookings[targetMatchDate].completed, true);
+        assert.ok(sched.advanceBookings[targetMatchDate].periodicChecks.includes('2026-10-20:09:30'));
+        assert.equal(notificationsSent.length, 0);
+
+        // 3. Admin cancels Court 1 (and books/blocks Court 1 with unrelated non-member or leaves open); no open replacement yet
+        liveSheetBookings = [
+          { court: 'Court 1', time: '6:30 PM', resId: 'res_admin_block', players: [], type: 'Blocked', durationMins: 90 },
+          { court: 'Court 2', time: '6:30 PM', resId: 'res_2', players: ['Charlie', 'Dave'], durationMins: 90 }
+        ];
+        replacementToBook = null;
+
+        // 3:30 PM periodic check detects Court 1 cancellation, removes it, tries re-booking, marks completed=false, alerts once
+        await checkAndExecuteAdvanceBookings({
+          sock: {},
+          recurringPolls,
+          persistPolls: () => {},
+          preBookCourtsForMatch,
+          customSanJoseParts: { year: 2026, month: 9, day: 20, weekday: 'tue', hour: 15, minute: 30 },
+          sendBookingNotifications
+        });
+        assert.equal(getBookingsCalls, 2);
+        assert.equal(preBookCalls.length, 1);
+        assert.deepEqual(preBookCalls[0].existingAdv, ['Court 2']);
+        assert.equal(sched.advanceBookings[targetMatchDate].completed, false);
+        assert.deepEqual(sched.advanceBookings[targetMatchDate].autoBookedCourts.map((c) => c.court), ['Court 2']);
+        assert.equal(notificationsSent.length, 1);
+        assert.match(notificationsSent[0].msg, /Advance Booking Cancelled/i);
+        assert.match(notificationsSent[0].msg, /Court 1/);
+
+        // 4. Next day 9:30 AM periodic check: Court 3 becomes available and is booked as replacement; no duplicate cancel spam
+        replacementToBook = { court: 'Court 3', time: '6:30 PM', reservationId: 'res_3', players: ['Alice', 'Bob'], duration: '90 Minutes' };
+        await checkAndExecuteAdvanceBookings({
+          sock: {},
+          recurringPolls,
+          persistPolls: () => {},
+          preBookCourtsForMatch,
+          customSanJoseParts: { year: 2026, month: 9, day: 21, weekday: 'wed', hour: 9, minute: 30 },
+          sendBookingNotifications
+        });
+        assert.equal(preBookCalls.length, 2);
+        assert.equal(sched.advanceBookings[targetMatchDate].completed, true);
+        assert.deepEqual(sched.advanceBookings[targetMatchDate].autoBookedCourts.map((c) => c.court), ['Court 2', 'Court 3']);
+        assert.equal(notificationsSent.length, 2); // summary for newly re-booked Court 3
+        assert.match(notificationsSent[1].msg, /2 of 2 courts/);
+
+        // 5. Same day 3:30 PM periodic check: admin cancels Court 3 (removed from sheet) AND replacement Court 4 is immediately booked
+        liveSheetBookings = [
+          { court: 'Court 2', time: '6:30 PM', resId: 'res_2', players: ['Charlie', 'Dave'], durationMins: 90 }
+        ];
+        replacementToBook = { court: 'Court 4', time: '6:30 PM', reservationId: 'res_4', players: ['Alice', 'Bob'], duration: '90 Minutes' };
+        await checkAndExecuteAdvanceBookings({
+          sock: {},
+          recurringPolls,
+          persistPolls: () => {},
+          preBookCourtsForMatch,
+          customSanJoseParts: { year: 2026, month: 9, day: 21, weekday: 'wed', hour: 15, minute: 30 },
+          sendBookingNotifications
+        });
+        assert.equal(preBookCalls.length, 3);
+        assert.deepEqual(preBookCalls[2].existingAdv, ['Court 2']);
+        assert.equal(sched.advanceBookings[targetMatchDate].completed, true);
+        assert.deepEqual(sched.advanceBookings[targetMatchDate].autoBookedCourts.map((c) => c.court), ['Court 2', 'Court 4']);
+        assert.equal(notificationsSent.length, 3);
+        assert.match(notificationsSent[2].msg, /Advance Booking Cancelled/i);
+        assert.match(notificationsSent[2].msg, /Court 3/);
+        assert.match(notificationsSent[2].msg, /Re-booked \*Court 4\*/);
+      } finally {
+        scvcc.checkCourtAvailability = originalCheckAvail;
+        scvcc.getCourtBookings = originalGetBookings;
+        scvcc.detectPrebookedCourt = originalDetectPrebooked;
+      }
+    });
   });
 
 
