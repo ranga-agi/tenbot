@@ -4,6 +4,9 @@ const {
   isIgnoredCourt,
   getAllCourtConfigs,
   getCourtConfig,
+  getCourtDescription,
+  findCourtDescriptionByName,
+  normalizeConfigs,
   isTentativeBookingTitle,
   matchesTentativePattern
 } = require('../lib/courtsConfig');
@@ -45,5 +48,24 @@ describe('courtsConfig', () => {
     } finally {
       courtsConfig.getTentativeBookingTitles = origGetTentative;
     }
+  });
+
+  it('should normalize system-level and config-level description for courts', () => {
+    const { configs, systems } = normalizeConfigs({
+      scvcc: {
+        host: 'https://www.scvcc.com',
+        description: 'Silver Creek Valley Country Club',
+        location: '37.28121, -121.76293',
+        configs: [
+          { name: 'SCVCC' },
+          { name: 'SCVCC-North', description: 'SCVCC North Courts' }
+        ]
+      }
+    });
+    assert.equal(systems.get('scvcc').description, 'Silver Creek Valley Country Club');
+    assert.equal(configs.get('scvcc').description, 'Silver Creek Valley Country Club');
+    assert.equal(configs.get('scvcc-north').description, 'SCVCC North Courts');
+    assert.equal(typeof getCourtDescription, 'function');
+    assert.equal(typeof findCourtDescriptionByName, 'function');
   });
 });

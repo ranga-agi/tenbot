@@ -1338,6 +1338,30 @@ describe('weather hourly infographic & poll integration', () => {
         assert.match(setRes, /\*Weather Location:\* 37\.3192, -122\.0322/);
         assert.equal(groupsConfig.getWeatherLocation(testGroupJid), '37.3192, -122.0322');
       }
+
+      // 5. Court description labels coordinate & city locations in infographic and alerts
+      courtsConfig.saveRawConfig({
+        scvcc: {
+          host: 'https://www.scvcc.com',
+          description: 'Silver Creek Valley Country Club',
+          location: '37.28121370579074, -121.76293163310936',
+          configs: [
+            { name: 'SCVCC' }
+          ]
+        }
+      });
+      assert.equal(courtsConfig.getCourtDescription('SCVCC'), 'Silver Creek Valley Country Club');
+      assert.equal(courtsConfig.findCourtDescriptionByName('SCVCC'), 'Silver Creek Valley Country Club');
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('SCVCC'), 'Silver Creek Valley Country Club (37.28121, -121.76293)');
+
+      groupsConfig.updateGroupConfig(testGroupJid, { location: 'default' });
+      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'Silver Creek Valley Country Club (37.28121, -121.76293)');
+      assert.equal(groupsConfig.getWeatherLocationLabel(testGroupJid), 'Silver Creek Valley Country Club');
+
+      const descReply = await weather.buildWeatherInfographicReply(null, { chatId: testGroupJid, returnSvg: true, loadSystemFonts: false });
+      assert.equal(descReply.view.locationLabel, 'Silver Creek Valley Country Club');
+      const descSvg = weather.renderWeatherInfographic(descReply.view, { returnSvg: true });
+      assert.match(descSvg.svg, /Silver Creek Valley Country Club/);
     } finally {
       if (origCourtsExists) fs.writeFileSync(courtsConfig.COURTS_FILE, origCourtsContent, 'utf-8');
       else if (fs.existsSync(courtsConfig.COURTS_FILE)) fs.unlinkSync(courtsConfig.COURTS_FILE);
