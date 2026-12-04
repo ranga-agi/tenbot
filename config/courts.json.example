@@ -1,6 +1,7 @@
 {
   "scvcc": {
     "host": "https://www.scvcc.com",
+    "location": "37.28121370579074, -121.76293163310936",
     "configs": [
       {
         "name": "SCVCC",

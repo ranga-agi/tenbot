@@ -134,6 +134,27 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(single.timeRange.startHourDecimal, 19);
     assert.equal(single.timeRange.endHourDecimal, 20.5);
     assert.equal(single.timeRange.isSingleTime, true);
+
+    const qMonthDay1 = weather.parseWeatherQuery('Dec 3', now);
+    assert.equal(qMonthDay1.targetDateKey, '2026-12-03');
+    assert.equal(qMonthDay1.location, null);
+
+    const qMonthDay2 = weather.parseWeatherQuery('December 5th 6pm-8pm Sunnyvale', now);
+    assert.equal(qMonthDay2.targetDateKey, '2026-12-05');
+    assert.equal(qMonthDay2.timeRange.startHourDecimal, 18);
+    assert.equal(qMonthDay2.timeRange.endHourDecimal, 20);
+    assert.equal(qMonthDay2.location, 'Sunnyvale');
+
+    const qMonthDay3 = weather.parseWeatherQuery('4 Jan SCVCC', new Date('2026-12-20T18:00:00Z'));
+    assert.equal(qMonthDay3.targetDateKey, '2027-01-04');
+    assert.equal(qMonthDay3.location, 'SCVCC');
+
+    const qMonthDay4 = weather.parseWeatherQuery('May 6pm', now);
+    assert.equal(qMonthDay4.targetDateKey, null);
+    assert.equal(qMonthDay4.timeRange.startHourDecimal, 18);
+
+    const qMonthDayInvalid = weather.parseWeatherQuery('Feb 30', now);
+    assert.equal(qMonthDayInvalid.targetDateKey, null);
   });
 
   it('getForecast requests °F, mph, inches, and 7-day hourly data from Open-Meteo', async () => {
@@ -986,7 +1007,7 @@ describe('weather hourly infographic & poll integration', () => {
     const origIsInQuietHours = groupsConfig.isInQuietHours;
 
     const groupStore = {
-      'group1@g.us': { jid: 'group1@g.us', name: 'Test Tennis', weatherLocation: 'Sunnyvale, CA', weatherAlerts: true }
+      'group1@g.us': { jid: 'group1@g.us', name: 'Test Tennis', location: 'Sunnyvale, CA', weatherAlerts: true }
     };
 
     groupsConfig.getGroupConfig = (jid) => groupStore[jid] || null;
@@ -1135,6 +1156,196 @@ describe('weather hourly infographic & poll integration', () => {
       groupsConfig.getGroupConfig = origGetGroupConfig;
       groupsConfig.updateGroupConfig = origUpdateGroupConfig;
       groupsConfig.isInQuietHours = origIsInQuietHours;
+    }
+  });
+
+  it('supports lat/long coordinates in parseLatLon, parseWeatherQuery, getForecast, courtsConfig, and !weather', async () => {
+    const fs = require('fs');
+    const courtsConfig = require('../lib/courtsConfig');
+
+    // 1. parseLatLon formats & validation
+    assert.deepEqual(weather.parseLatLon('37.3382, -121.8863'), {
+      latitude: 37.3382, longitude: -121.8863, label: null, timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon('37.3382,-121.8863'), {
+      latitude: 37.3382, longitude: -121.8863, label: null, timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon('37.3382 -121.8863'), {
+      latitude: 37.3382, longitude: -121.8863, label: null, timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon('37.3382° N, 121.8863° W'), {
+      latitude: 37.3382, longitude: -121.8863, label: null, timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon('121.8863W, 37.3382N'), {
+      latitude: 37.3382, longitude: -121.8863, label: null, timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon('SCVCC (37.2654, -122.0230)'), {
+      latitude: 37.2654, longitude: -122.023, label: 'SCVCC', timezone: null
+    });
+    assert.deepEqual(weather.parseLatLon({ lat: 37.2654, lng: -122.023, label: 'Court Club' }), {
+      latitude: 37.2654, longitude: -122.023, label: 'Court Club', timezone: null
+    });
+    assert.equal(weather.parseLatLon('San Jose, CA'), null);
+    assert.equal(weather.parseLatLon('95.5, -121.8863'), null);
+    assert.equal(weather.parseLatLon('37.3382, -185.0'), null);
+    assert.equal(weather.parseLatLon('Courts (1, 2)'), null);
+    assert.equal(weather.parseLatLon('2 4'), null);
+
+    // 2. parseWeatherQuery preserves lat/long alongside day/time/best
+    const now = new Date('2026-12-01T14:00:00-08:00');
+    const q1 = weather.parseWeatherQuery('tomorrow 6pm-8pm 37.2654, -122.0230', now);
+    assert.equal(q1.targetDateKey, '2026-12-02');
+    assert.equal(q1.timeRange.startHourDecimal, 18);
+    assert.equal(q1.timeRange.endHourDecimal, 20);
+    assert.equal(q1.location, '37.2654, -122.0230');
+
+    const q2 = weather.parseWeatherQuery('37.2654,-122.0230, tomorrow', now);
+    assert.equal(q2.targetDateKey, '2026-12-02');
+    assert.equal(q2.location, '37.2654,-122.0230');
+
+    const q3 = weather.parseWeatherQuery('best 37.2654 -122.0230', now);
+    assert.equal(q3.isBestWindows, true);
+    assert.equal(q3.location, '37.2654 -122.0230');
+
+    // 3. getForecast skips name-geocoding and calls Open-Meteo directly with exact coordinates
+    const requestedUrls = [];
+    global.fetch = async (url) => {
+      requestedUrls.push(url);
+      if (url.includes('geocoding-api.open-meteo.com') || url.includes('nominatim.openstreetmap.org')) {
+        throw new Error('Geocoder should not be called for lat/long coordinates');
+      }
+      if (url.includes('air-quality-api.open-meteo.com')) {
+        return { ok: true, json: async () => ({ hourly: { time: [], us_aqi: [] } }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          timezone: 'America/Los_Angeles',
+          daily: {
+            time: ['2026-12-01'],
+            temperature_2m_max: [66],
+            temperature_2m_min: [49],
+            precipitation_probability_max: [5],
+            weather_code: [0],
+            sunrise: ['2026-12-01T07:04'],
+            sunset: ['2026-12-01T16:51']
+          },
+          hourly: {
+            time: Array.from({ length: 24 }, (_, h) => `2026-12-01T${String(h).padStart(2, '0')}:00`),
+            temperature_2m: Array.from({ length: 24 }, () => 60),
+            apparent_temperature: Array.from({ length: 24 }, () => 59),
+            precipitation_probability: Array.from({ length: 24 }, () => 5),
+            precipitation: Array.from({ length: 24 }, () => 0),
+            wind_speed_10m: Array.from({ length: 24 }, () => 5),
+            wind_gusts_10m: Array.from({ length: 24 }, () => 9),
+            wind_direction_10m: Array.from({ length: 24 }, () => 315),
+            weather_code: Array.from({ length: 24 }, () => 0),
+            cloud_cover: Array.from({ length: 24 }, () => 10)
+          }
+        })
+      };
+    };
+
+    const coordForecast = await weather.getForecast('37.2654, -122.0230');
+    assert.equal(requestedUrls.length, 1);
+    assert.match(requestedUrls[0], /latitude=37\.2654&longitude=-122\.023/);
+    assert.equal(coordForecast.label, '37.2654, -122.023');
+
+    const labeledForecast = await weather.getForecast('SCVCC (37.2654, -122.0230)');
+    assert.equal(labeledForecast.label, 'SCVCC');
+    assert.equal(labeledForecast.latitude, 37.2654);
+    assert.equal(labeledForecast.longitude, -122.023);
+
+    // 4. Court config coordinates -> group fallback & !weather <courtName>
+    const origCourtsExists = fs.existsSync(courtsConfig.COURTS_FILE);
+    const origCourtsContent = origCourtsExists ? fs.readFileSync(courtsConfig.COURTS_FILE, 'utf-8') : null;
+    const origGroupsExists = fs.existsSync(require('../lib/paths').GROUPS_FILE);
+    const origGroupsContent = origGroupsExists ? fs.readFileSync(require('../lib/paths').GROUPS_FILE, 'utf-8') : null;
+
+    try {
+      courtsConfig.saveRawConfig({
+        scvcc: {
+          host: 'https://www.scvcc.com',
+          location: '37.2654, -122.023',
+          configs: [
+            { name: 'SCVCC' },
+            { name: 'BayClub', location: '37.3861, -121.9682' }
+          ]
+        },
+        cuesta: {
+          host: 'https://example.com',
+          location: '37.3728, -122.0835',
+          configs: [
+            { name: 'AccountA' }
+          ]
+        }
+      });
+
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('SCVCC'), 'SCVCC (37.2654, -122.023)');
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('BayClub'), 'BayClub (37.3861, -121.9682)');
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('AccountA'), 'AccountA (37.3728, -122.0835)');
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('cuesta'), 'cuesta (37.3728, -122.0835)');
+      assert.equal(courtsConfig.findWeatherLocationByCourtName('NonExistent'), null);
+
+      const dummyContext = {
+        chatHistories: new Map(),
+        groupMetadataCache: new Map(),
+        messageStore: new Map(),
+        activePolls: new Map(),
+        latestPollIdByChat: new Map(),
+        recurringPolls: new Map(),
+        persistPolls: () => {},
+        nameFor: (jid) => jid || 'Someone'
+      };
+
+      const cmdDirect = await routeCommand(null, '!weather 37.2654, -122.0230', 'chat@g.us', 'Alice', {}, dummyContext);
+      assert.equal(Buffer.isBuffer(cmdDirect.image), true);
+      assert.equal(cmdDirect.image.slice(0, 4).toString('hex'), '89504e47');
+
+      const cmdByCourt = await routeCommand(null, '!weather BayClub', 'chat@g.us', 'Alice', {}, dummyContext);
+      assert.equal(Buffer.isBuffer(cmdByCourt.image), true);
+      assert.ok(requestedUrls.some((u) => u.includes('latitude=37.3861&longitude=-121.9682')));
+
+      // Inherited via group's courtConfig when group doesn't override location
+      const origGetGroupConfig = groupsConfig.getGroupConfig;
+      try {
+        groupsConfig.getGroupConfig = () => ({ name: 'Court Group', courtConfig: 'SCVCC' });
+        assert.equal(groupsConfig.getWeatherLocation('courtgroup@g.us'), 'SCVCC (37.2654, -122.023)');
+      } finally {
+        groupsConfig.getGroupConfig = origGetGroupConfig;
+      }
+
+      // Real groups.json resolution + !setgroupconfig with unquoted lat, lon
+      const rawGroups = groupsConfig.loadRawConfig() || { defaults: {}, groups: {} };
+      const testGroupJid = '998877665544@g.us';
+      rawGroups.groups = rawGroups.groups || {};
+      rawGroups.groups[testGroupJid] = { name: 'LatLonTestGroup', courtBookingEnabled: true, courtConfig: 'SCVCC' };
+      groupsConfig.saveRawConfig(rawGroups);
+
+      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'SCVCC (37.2654, -122.023)');
+      assert.match(groupsConfig.formatGroupConfig(testGroupJid), /\*Weather Location:\* SCVCC \(37\.2654, -122\.023\)/);
+
+      groupsConfig.updateGroupConfig(testGroupJid, { location: '37.3382, -121.8863' });
+      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), '37.3382, -121.8863');
+
+      groupsConfig.updateGroupConfig(testGroupJid, { location: 'default' });
+      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'SCVCC (37.2654, -122.023)');
+
+      const { handleGroupCommand } = require('../lib/commands/groupCommands');
+      const superAdmins = [...groupsConfig.getSuperAdminLids()];
+      if (superAdmins[0]) {
+        const setRes = await handleGroupCommand({}, '!setgroupconfig LatLonTestGroup location=37.3192, -122.0322', 'dm@s.whatsapp.net', superAdmins[0]);
+        assert.match(setRes, /\*Weather Location:\* 37\.3192, -122\.0322/);
+        assert.equal(groupsConfig.getWeatherLocation(testGroupJid), '37.3192, -122.0322');
+      }
+    } finally {
+      if (origCourtsExists) fs.writeFileSync(courtsConfig.COURTS_FILE, origCourtsContent, 'utf-8');
+      else if (fs.existsSync(courtsConfig.COURTS_FILE)) fs.unlinkSync(courtsConfig.COURTS_FILE);
+      courtsConfig.reloadConfig();
+
+      if (origGroupsExists) fs.writeFileSync(require('../lib/paths').GROUPS_FILE, origGroupsContent, 'utf-8');
+      else if (fs.existsSync(require('../lib/paths').GROUPS_FILE)) fs.unlinkSync(require('../lib/paths').GROUPS_FILE);
+      groupsConfig.reloadConfig();
     }
   });
 
