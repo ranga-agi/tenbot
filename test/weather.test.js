@@ -444,6 +444,16 @@ describe('weather hourly infographic & poll integration', () => {
     assert.match(svg, /Singles &amp; Doubles/);
     assert.doesNotMatch(svg, /🎾/);
     assert.match(svg, /55°/);
+    assert.match(svg, /PRECIPITATION/);
+    assert.match(svg, /stroke="#818cf8"/);
+    assert.doesNotMatch(svg, /url\(#precipFill\)/);
+    assert.match(svg, />100%</);
+    assert.match(svg, />50%</);
+    assert.match(svg, />0%</);
+    assert.match(svg, />0\.10"</);
+    assert.match(svg, />0\.05"</);
+    assert.match(svg, />0\.00"</);
+    assert.match(svg, /Rain in\/hr \(bars\) • 0\.00&quot; total/);
     assert.match(svg, /font-size="24"/);
     assert.match(svg, /font-size="26"/);
     assert.match(svg, /font-size="31"/);
@@ -462,6 +472,31 @@ describe('weather hourly infographic & poll integration', () => {
       png.length > noFontPng.length + 25000,
       `expected bundled fonts to render text (${png.length} vs ${noFontPng.length} bytes)`
     );
+
+    // Rainy forecast includes both probability curve and hourly rainfall amount bars/labels
+    const rainyForecast = createMockForecast({
+      hourlyOverrides: {
+        17: { rainChance: 15, precipIn: 0 },
+        18: { rainChance: 45, precipIn: 0.03, weatherCode: 61, condition: 'Slight rain' },
+        19: { rainChance: 80, precipIn: 0.12, weatherCode: 63, condition: 'Moderate rain' },
+        20: { rainChance: 65, precipIn: 0.07, weatherCode: 61, condition: 'Slight rain' },
+        21: { rainChance: 25, precipIn: 0.003, weatherCode: 51, condition: 'Light drizzle' },
+        22: { rainChance: 10, precipIn: 0 }
+      }
+    });
+    const rainyView = weather.buildHourlyWeatherView(rainyForecast, {
+      activePolls,
+      chatId: 'chat@g.us',
+      nowMs: new Date('2026-12-01T14:00:00-08:00').getTime()
+    });
+    const { svg: rainySvg } = weather.renderWeatherInfographic(rainyView, { returnSvg: true });
+    assert.match(rainySvg, /Rain in\/hr \(bars\)/);
+    assert.match(rainySvg, /0\.22&quot; total/);
+    assert.match(rainySvg, /0\.12"/);
+    assert.match(rainySvg, /&lt;0\.01"/);
+    assert.match(rainySvg, /fill="#c084fc"/);
+    const rainyPng = weather.renderWeatherInfographic(rainyView, { loadSystemFonts: false });
+    assert.equal(rainyPng.slice(0, 4).toString('hex'), '89504e47');
   });
 
   it('supports explicit time range in buildHourlyWeatherView and infographic rendering', () => {
@@ -1101,5 +1136,156 @@ describe('weather hourly infographic & poll integration', () => {
       groupsConfig.updateGroupConfig = origUpdateGroupConfig;
       groupsConfig.isInQuietHours = origIsInQuietHours;
     }
+  });
+
+  it('falls back to NWS (US) and MET Norway (global) + Nominatim geocoding when Open-Meteo fails', async () => {
+    // 1. Open-Meteo geocode & forecast fail -> Nominatim geocode + NWS hourly & grid fallback
+    const usFetch = async (url) => {
+      if (url.includes('geocoding-api.open-meteo.com')) {
+        throw new Error('fetch failed');
+      }
+      if (url.includes('nominatim.openstreetmap.org')) {
+        return {
+          ok: true,
+          json: async () => ([{
+            lat: '37.3382',
+            lon: '-121.8863',
+            display_name: 'San Jose, Santa Clara County, California, United States',
+            address: { city: 'San Jose', state: 'California', country: 'United States' }
+          }])
+        };
+      }
+      if (url.includes('api.open-meteo.com/v1/forecast')) {
+        const err = new Error('fetch failed');
+        err.cause = { code: 'UND_ERR_CONNECT_TIMEOUT' };
+        throw err;
+      }
+      if (url.includes('api.weather.gov/points/')) {
+        return {
+          ok: true,
+          json: async () => ({
+            properties: {
+              timeZone: 'America/Los_Angeles',
+              forecastHourly: 'https://api.weather.gov/gridpoints/MTR/99,82/forecast/hourly',
+              forecastGridData: 'https://api.weather.gov/gridpoints/MTR/99,82'
+            }
+          })
+        };
+      }
+      if (url.includes('/forecast/hourly')) {
+        return {
+          ok: true,
+          json: async () => ({
+            properties: {
+              periods: [
+                {
+                  startTime: '2026-12-01T18:00:00-08:00',
+                  temperature: 56,
+                  temperatureUnit: 'F',
+                  probabilityOfPrecipitation: { value: 20 },
+                  dewpoint: { value: 10 },
+                  relativeHumidity: { value: 78 },
+                  windSpeed: '6 to 10 mph',
+                  windDirection: 'NW',
+                  shortForecast: 'Partly Cloudy'
+                },
+                {
+                  startTime: '2026-12-01T19:00:00-08:00',
+                  temperature: 54,
+                  temperatureUnit: 'F',
+                  probabilityOfPrecipitation: { value: 40 },
+                  dewpoint: { value: 9.5 },
+                  relativeHumidity: { value: 82 },
+                  windSpeed: '9 mph',
+                  windDirection: 'WNW',
+                  shortForecast: 'Chance Light Rain'
+                }
+              ]
+            }
+          })
+        };
+      }
+      if (url.includes('/gridpoints/MTR/99,82')) {
+        return {
+          ok: true,
+          json: async () => ({
+            properties: {
+              quantitativePrecipitation: { values: [{ validTime: '2026-12-02T03:00:00+00:00/PT1H', value: 0.508 }] },
+              windGust: { values: [{ validTime: '2026-12-02T03:00:00+00:00/PT1H', value: 24.14 }] },
+              skyCover: { values: [{ validTime: '2026-12-02T03:00:00+00:00/PT1H', value: 75 }] },
+              apparentTemperature: { values: [{ validTime: '2026-12-02T03:00:00+00:00/PT1H', value: 11.11 }] }
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const usForecast = await weather.getForecast('San Jose, CA', { fetchImpl: usFetch, timeoutMs: 200 });
+    assert.equal(usForecast.sourceLabel, 'NWS Hourly Forecast');
+    assert.equal(usForecast.label, 'San Jose, California, United States');
+    assert.equal(usForecast.hourly.length, 2);
+    assert.equal(usForecast.hourly[0].windMph, 8);
+    assert.equal(usForecast.hourly[1].rainChance, 40);
+    assert.equal(usForecast.hourly[1].precipIn, 0.02);
+    assert.ok(usForecast.days[0].sunsetDecimal > 16);
+
+    // 2. Open-Meteo fails & NWS returns 404 (international city) -> MET Norway fallback
+    const intlFetch = async (url) => {
+      if (url.includes('geocoding-api.open-meteo.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            results: [{ latitude: 43.6532, longitude: -79.3832, name: 'Toronto', admin1: 'Ontario', country: 'Canada', timezone: 'America/Toronto' }]
+          })
+        };
+      }
+      if (url.includes('api.open-meteo.com/v1/forecast')) {
+        return { ok: false, status: 503 };
+      }
+      if (url.includes('api.weather.gov/points/')) {
+        return { ok: false, status: 404 };
+      }
+      if (url.includes('api.met.no/weatherapi/locationforecast/')) {
+        return {
+          ok: true,
+          json: async () => ({
+            properties: {
+              timeseries: [
+                {
+                  time: '2026-12-01T22:00:00Z',
+                  data: {
+                    instant: {
+                      details: {
+                        air_temperature: 5,
+                        apparent_air_temperature: 2,
+                        dew_point_temperature: 1,
+                        relative_humidity: 75,
+                        cloud_area_fraction: 40,
+                        ultraviolet_index_clear_sky: 0.4,
+                        wind_from_direction: 270,
+                        wind_speed: 4,
+                        wind_speed_of_gust: 7
+                      }
+                    },
+                    next_1_hours: {
+                      summary: { symbol_code: 'partlycloudy_night' },
+                      details: { precipitation_amount: 0 }
+                    }
+                  }
+                }
+              ]
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const intlForecast = await weather.getForecast('Toronto', { fetchImpl: intlFetch, timeoutMs: 200 });
+    assert.equal(intlForecast.sourceLabel, 'MET Norway Forecast');
+    assert.equal(intlForecast.timezone, 'America/Toronto');
+    assert.equal(intlForecast.hourly[0].temp, 41);
+    assert.equal(intlForecast.hourly[0].windDirLabel, 'W');
   });
 });
