@@ -3,6 +3,7 @@
     "host": "https://www.scvcc.com",
     "description": "SCVCC Tennis Courts",
     "location": "37.28121370579074, -121.76293163310936",
+    "closingTime": "10:00pm",
     "configs": [
       {
         "name": "SCVCC",

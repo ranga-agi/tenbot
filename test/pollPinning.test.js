@@ -628,5 +628,47 @@ describe('Poll Pinning Support', () => {
       assert.equal(ctx.activePolls.get('p_cleanup').pinned, false);
       assert.ok(sock.sent.some((s) => s.content?.pin?.id === 'p_cleanup' && s.content?.type === 2));
     });
+
+    it('uses configured court closing time for unpinning (defaulting to 10 PM PT when omitted)', async () => {
+      const sock = createMockSock();
+      const ctx = createContext();
+      const { createSanJoseDate } = require('../lib/pollTime');
+      const courtsConfig = require('../lib/courtsConfig');
+      const origGetClosing = courtsConfig.getCourtClosingTime;
+
+      try {
+        // Configure 9:00 PM PT court system closing time
+        courtsConfig.getCourtClosingTime = () => ({
+          hour: 21,
+          minute: 0,
+          raw: '21:00',
+          formatted: '9pm',
+          display: '9:00 PM',
+          isDefault: false
+        });
+
+        const playMs = createSanJoseDate(2026, 11, 10, 18, 0, 0).getTime(); // 6:00 PM PT
+        const ninePmMs = createSanJoseDate(2026, 11, 10, 21, 0, 0).getTime(); // 9:00 PM PT
+
+        ctx.activePolls.set('p_early_close', {
+          remoteJid: groupJid,
+          status: 'active',
+          name: 'Early Closing Court 6pm',
+          playAt: new Date(playMs).toISOString(),
+          pinned: true,
+          messageKey: { remoteJid: groupJid, id: 'p_early_close', fromMe: true }
+        });
+
+        // At 8:55 PM PT: still pinned
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, ninePmMs - 5 * 60 * 1000), []);
+        assert.equal(ctx.activePolls.get('p_early_close').pinned, true);
+
+        // At 9:01 PM PT (past configured 9 PM court closing time): unpinned
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, ninePmMs + 60 * 1000), ['p_early_close']);
+        assert.equal(ctx.activePolls.get('p_early_close').pinned, false);
+      } finally {
+        courtsConfig.getCourtClosingTime = origGetClosing;
+      }
+    });
   });
 });
