@@ -72,7 +72,7 @@ function adminMsg(groupJid) {
 
 describe('Poll Pinning Support', () => {
   describe('lib/pollPinning helpers', () => {
-    it('parses and formats pin durations accurately', () => {
+    it('parses and formats pin durations accurately and resolves Baileys pin duration', () => {
       assert.equal(pollPinning.parsePinDuration('24h'), 86400);
       assert.equal(pollPinning.parsePinDuration('1d'), 86400);
       assert.equal(pollPinning.parsePinDuration(86400), 86400);
@@ -90,17 +90,8 @@ describe('Poll Pinning Support', () => {
       assert.equal(pollPinning.formatPinDuration(604800), '7d');
       assert.equal(pollPinning.formatPinDuration(2592000), '30d');
       assert.equal(pollPinning.formatPinDuration(null), 'auto');
-    });
 
-    it('parses pin count values and resolves Baileys pin duration', () => {
-      assert.equal(pollPinning.parsePinCount(2), 2);
-      assert.equal(pollPinning.parsePinCount('3'), 3);
-      assert.equal(pollPinning.parsePinCount(0), 0);
-      assert.equal(pollPinning.parsePinCount('default'), null);
-      assert.equal(pollPinning.parsePinCount('reset'), null);
-      assert.equal(pollPinning.parsePinCount(-1), undefined);
-      assert.equal(pollPinning.parsePinCount(1.5), undefined);
-      assert.equal(pollPinning.parsePinCount('abc'), undefined);
+      assert.equal(pollPinning.parsePinCount, undefined);
 
       const now = Date.now();
       assert.equal(pollPinning.resolveBaileysPinSeconds(now + 2 * 86400 * 1000, null), 604800);
@@ -133,44 +124,25 @@ describe('Poll Pinning Support', () => {
       assert.equal(p5.pinDurationInvalid, '12h');
     });
 
-    it('parses recurring pin and pinCount flags and NL phrases', () => {
+    it('parses recurring pin and pinDuration flags without removed pinCount', () => {
       const r1 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --pin');
       assert.equal(r1.pin, true);
       assert.equal(r1.pinCount, undefined);
 
-      const r2 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --pin-count=2');
+      const r2 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --pin --pin-duration=30d');
       assert.equal(r2.pin, true);
-      assert.equal(r2.pinCount, 2);
+      assert.equal(r2.pinDuration, 2592000);
+      assert.equal(r2.pinCount, undefined);
 
-      const r3 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --keep-pinned 3');
-      assert.equal(r3.pin, true);
-      assert.equal(r3.pinCount, 3);
-
-      const r4 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --pinned-instances=2 --pin-duration=30d');
-      assert.equal(r4.pin, true);
-      assert.equal(r4.pinCount, 2);
-      assert.equal(r4.pinDuration, 2592000);
-
-      const r5 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays keep last 2 pinned');
-      assert.equal(r5.pin, true);
-      assert.equal(r5.pinCount, 2);
-
-      const r6 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --pin-count=0');
-      assert.equal(r6.pin, false);
-      assert.equal(r6.pinCount, null);
-
-      const m1 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --keep-pinned=2');
+      const m1 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --pin --pin-duration=24h');
       assert.equal(m1.action, 'modify');
       assert.equal(m1.updates.pin, true);
-      assert.equal(m1.updates.pinCount, 2);
+      assert.equal(m1.updates.pinDuration, 86400);
+      assert.equal(m1.updates.pinCount, undefined);
 
-      const m2 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --pin-count=default');
+      const m2 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --no-pin');
       assert.equal(m2.action, 'modify');
-      assert.equal(m2.updates.pinCount, null);
-
-      const m3 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --no-pin');
-      assert.equal(m3.action, 'modify');
-      assert.equal(m3.updates.pin, false);
+      assert.equal(m2.updates.pin, false);
 
       const mi1 = pollCommands.parseModifyInstanceCommand('!modifyinstance rec_1 --pin');
       assert.equal(mi1.targetId, 'rec_1');
@@ -320,10 +292,10 @@ describe('Poll Pinning Support', () => {
     });
   });
 
-  describe('recurring poll pin rotation, safety, lifecycle, and in-place modifications', () => {
+  describe('recurring poll pinning, lifecycle, in-place modifications, and auto-unpin on expiry', () => {
     const groupJid = groupsConfig.getGroupJid('Bot-testing') || '120363000000000001@g.us';
 
-    it('unpins the previous instance BEFORE pinning the new one when pinCount is unspecified (default 1)', async () => {
+    it('pins each recurring poll instance without unpinning earlier upcoming ones, and unpins active instances when disabled via modifyRecurringPoll', async () => {
       const sock = createMockSock();
       const ctx = createContext();
 
@@ -342,18 +314,14 @@ describe('Poll Pinning Support', () => {
           pin: true
         }
       });
-      assert.match(schedMsg, /Pin Poll:\* Yes \(keep 1 pinned — unpins previous\)/);
+      assert.match(schedMsg, /Pin Poll:\* Yes/);
       const [schedId, sched] = [...ctx.recurringPolls.entries()][0];
       assert.equal(sched.pin, true);
-      assert.equal(sched.pinCount, null);
+      assert.equal(sched.pinCount, undefined);
+      assert.equal(sched.pinnedInstances, undefined);
 
       const day0 = pollTime.getSanJoseParts(new Date(Date.now()));
       const day1 = pollTime.getSanJoseParts(new Date(Date.now() + 86400 * 1000));
-      const day2 = pollTime.getSanJoseParts(new Date(Date.now() + 2 * 86400 * 1000));
-      const pad2 = (n) => String(n).padStart(2, '0');
-      const day2TargetKey = `${day2.year}-${pad2(day2.month + 1)}-${pad2(day2.day)}`;
-      const day3Date = pollTime.getSanJoseParts(new Date(Date.now() + 3 * 86400 * 1000));
-      const day3TargetKey = `${day3Date.year}-${pad2(day3Date.month + 1)}-${pad2(day3Date.day)}`;
 
       // Post 1 (today 8:05 AM PT -> posts tomorrow's match poll)
       await recurringPollsModule.checkAndPostRecurringPolls({
@@ -365,11 +333,11 @@ describe('Poll Pinning Support', () => {
         getTargetGroupJid: () => groupJid,
         customSanJoseParts: { ...day0, hour: 8, minute: 5, second: 0 }
       });
-      assert.equal(sched.pinnedInstances.length, 1);
-      const poll1Id = sched.pinnedInstances[0].pollId;
+      assert.equal(ctx.activePolls.size, 1);
+      const [poll1Id] = [...ctx.activePolls.keys()];
       assert.equal(ctx.activePolls.get(poll1Id).pinned, true);
 
-      // Post 2 (tomorrow 8:05 AM PT -> posts day+2 match poll)
+      // Post 2 (tomorrow 8:05 AM PT -> posts day+2 match poll while day+1 hasn't reached 7pm yet)
       const beforeDay2Len = sock.sent.length;
       await recurringPollsModule.checkAndPostRecurringPolls({
         sock,
@@ -381,145 +349,17 @@ describe('Poll Pinning Support', () => {
         customSanJoseParts: { ...day1, hour: 8, minute: 5, second: 0 }
       });
       const day2PinOps = sock.sent.slice(beforeDay2Len).filter((s) => s.content?.pin);
-      assert.equal(day2PinOps.length, 2);
-      // Unpin previous MUST happen BEFORE pin new
-      assert.equal(day2PinOps[0].content.type, 2);
-      assert.equal(day2PinOps[0].content.pin.id, poll1Id);
-      assert.equal(day2PinOps[1].content.type, 1);
-
-      const poll2Id = day2PinOps[1].content.pin.id;
+      // Only pins the new poll — does NOT unpin still-upcoming poll1Id
+      assert.equal(day2PinOps.length, 1);
+      assert.equal(day2PinOps[0].content.type, 1);
+      const poll2Id = day2PinOps[0].content.pin.id;
       assert.notEqual(poll2Id, poll1Id);
-      assert.equal(ctx.activePolls.get(poll1Id).pinned, false);
+      assert.equal(ctx.activePolls.get(poll1Id).pinned, true);
       assert.equal(ctx.activePolls.get(poll2Id).pinned, true);
-      assert.deepEqual(sched.pinnedInstances.map((e) => e.pollId), [poll2Id]);
 
-      // Day 3 via triggerRecurringPoll
-      const beforeDay3Len = sock.sent.length;
-      const trigRes = await recurringPollsModule.triggerRecurringPoll({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        scheduleId: schedId,
-        targetDayOrDate: day3TargetKey,
-        force: false,
-        chatId: groupJid,
-        sender: 'Admin',
-        senderJid: 'admin@s.whatsapp.net',
-        createMatchPoll: pollCommands.createMatchPoll,
-        context: ctx,
-        customSanJoseParts: { ...day1, hour: 9, minute: 0, second: 0 }
-      });
-      assert.match(trigRes, /Triggered poll for recurring schedule/);
-      const day3PinOps = sock.sent.slice(beforeDay3Len).filter((s) => s.content?.pin);
-      assert.equal(day3PinOps.length, 2);
-      assert.equal(day3PinOps[0].content.type, 2);
-      assert.equal(day3PinOps[0].content.pin.id, poll2Id);
-      assert.equal(day3PinOps[1].content.type, 1);
-    });
-
-    it('keeps up to N pinned instances when pinCount=2 and only unpins oldest when exceeded', async () => {
-      const sock = createMockSock();
-      const ctx = createContext();
-
-      await recurringPollsModule.scheduleRecurringPoll({
-        recurringPolls: ctx.recurringPolls,
-        persistPolls: ctx.persistPolls,
-        targetChatId: groupJid,
-        sender: 'Admin',
-        senderJid: 'admin@s.whatsapp.net',
-        params: {
-          size: 4,
-          matchTime: '7pm',
-          postTime: '1 day before at 8am',
-          days: 'everyday',
-          courtsStrategy: 'none',
-          pin: true,
-          pinCount: 2
-        }
-      });
-      const [schedId, sched] = [...ctx.recurringPolls.entries()][0];
-      const d0 = pollTime.getSanJoseParts(new Date(Date.now()));
-      const d1 = pollTime.getSanJoseParts(new Date(Date.now() + 86400 * 1000));
-      const d2 = pollTime.getSanJoseParts(new Date(Date.now() + 2 * 86400 * 1000));
-
-      // Post 1
-      await recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        createMatchPoll: pollCommands.createMatchPoll,
-        getTargetGroupJid: () => groupJid,
-        customSanJoseParts: { ...d0, hour: 8, minute: 5, second: 0 }
-      });
-      const id1 = sched.pinnedInstances[0].pollId;
-
-      // Post 2 -> should NOT unpin #1
-      const before2 = sock.sent.length;
-      await recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        createMatchPoll: pollCommands.createMatchPoll,
-        getTargetGroupJid: () => groupJid,
-        customSanJoseParts: { ...d1, hour: 8, minute: 5, second: 0 }
-      });
-      const ops2 = sock.sent.slice(before2).filter((s) => s.content?.pin);
-      assert.equal(ops2.length, 1);
-      assert.equal(ops2[0].content.type, 1);
-      const id2 = sched.pinnedInstances[1].pollId;
-      assert.equal(ctx.activePolls.get(id1).pinned, true);
-      assert.equal(ctx.activePolls.get(id2).pinned, true);
-
-      // Post 3 -> should unpin #1 BEFORE pinning #3, keeping [#2, #3]
-      const before3 = sock.sent.length;
-      await recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        createMatchPoll: pollCommands.createMatchPoll,
-        getTargetGroupJid: () => groupJid,
-        customSanJoseParts: { ...d2, hour: 8, minute: 5, second: 0 }
-      });
-      const ops3 = sock.sent.slice(before3).filter((s) => s.content?.pin);
-      assert.equal(ops3.length, 2);
-      assert.equal(ops3[0].content.type, 2);
-      assert.equal(ops3[0].content.pin.id, id1);
-      assert.equal(ops3[1].content.type, 1);
-      const id3 = ops3[1].content.pin.id;
-
-      assert.equal(ctx.activePolls.get(id1).pinned, false);
-      assert.equal(ctx.activePolls.get(id2).pinned, true);
-      assert.equal(ctx.activePolls.get(id3).pinned, true);
-      assert.deepEqual(sched.pinnedInstances.map((e) => e.pollId), [id2, id3]);
-
-      // Lower pinCount to 1 via modifyRecurringPoll -> unpins oldest (#2), leaving [#3]
-      const beforeMod = sock.sent.length;
-      const modReply = await recurringPollsModule.modifyRecurringPoll({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        targetChatId: groupJid,
-        sender: 'Admin',
-        senderJid: 'admin@s.whatsapp.net',
-        scheduleId: schedId,
-        updates: { pinCount: 1 }
-      });
-      assert.match(modReply, /Pin Poll:\* Yes \(keep latest 1 pinned/);
-      const modOps = sock.sent.slice(beforeMod).filter((s) => s.content?.pin);
-      assert.equal(modOps.length, 1);
-      assert.equal(modOps[0].content.type, 2);
-      assert.equal(modOps[0].content.pin.id, id2);
-      assert.equal(ctx.activePolls.get(id2).pinned, false);
-      assert.deepEqual(sched.pinnedInstances.map((e) => e.pollId), [id3]);
-
-      // Disable pinning via modifyRecurringPoll -> unpins #3
+      // Disable pinning via modifyRecurringPoll -> unpins active pinned instances for this schedule
       const beforeOff = sock.sent.length;
-      await recurringPollsModule.modifyRecurringPoll({
+      const modOffMsg = await recurringPollsModule.modifyRecurringPoll({
         sock,
         recurringPolls: ctx.recurringPolls,
         activePolls: ctx.activePolls,
@@ -530,64 +370,12 @@ describe('Poll Pinning Support', () => {
         scheduleId: schedId,
         updates: { pin: false }
       });
+      assert.match(modOffMsg, /Pin Poll: \*Disabled\*/);
       const offOps = sock.sent.slice(beforeOff).filter((s) => s.content?.pin);
-      assert.equal(offOps.length, 1);
-      assert.equal(offOps[0].content.type, 2);
-      assert.equal(offOps[0].content.pin.id, id3);
-      assert.equal(sched.pinnedInstances.length, 0);
-    });
-
-    it('does NOT unpin the previous poll if creating/sending the new recurring poll fails', async () => {
-      const sock = createMockSock();
-      const ctx = createContext();
-
-      await recurringPollsModule.scheduleRecurringPoll({
-        recurringPolls: ctx.recurringPolls,
-        persistPolls: ctx.persistPolls,
-        targetChatId: groupJid,
-        sender: 'Admin',
-        senderJid: 'admin@s.whatsapp.net',
-        params: {
-          size: 4,
-          matchTime: '7pm',
-          postTime: '8am',
-          days: 'everyday',
-          courtsStrategy: 'none',
-          pin: true
-        }
-      });
-      const [, sched] = [...ctx.recurringPolls.entries()][0];
-
-      // Post 1 succeeds
-      await recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        createMatchPoll: pollCommands.createMatchPoll,
-        getTargetGroupJid: () => groupJid,
-        customSanJoseParts: { year: 2026, month: 5, day: 10, hour: 8, minute: 5, second: 0 }
-      });
-      const id1 = sched.pinnedInstances[0].pollId;
-      assert.equal(ctx.activePolls.get(id1).pinned, true);
-
-      // Fail Day 2 poll send
-      sock.failNextPollSend = true;
-      const beforeFail = sock.sent.length;
-      await recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls: ctx.recurringPolls,
-        activePolls: ctx.activePolls,
-        persistPolls: ctx.persistPolls,
-        createMatchPoll: pollCommands.createMatchPoll,
-        getTargetGroupJid: () => groupJid,
-        customSanJoseParts: { year: 2026, month: 5, day: 11, hour: 8, minute: 5, second: 0 }
-      });
-
-      const opsAfterFail = sock.sent.slice(beforeFail).filter((s) => s.content?.pin);
-      assert.equal(opsAfterFail.length, 0);
-      assert.equal(ctx.activePolls.get(id1).pinned, true);
-      assert.deepEqual(sched.pinnedInstances.map((e) => e.pollId), [id1]);
+      assert.equal(offOps.length, 2);
+      assert.ok(offOps.every((op) => op.content.type === 2));
+      assert.equal(ctx.activePolls.get(poll1Id).pinned, false);
+      assert.equal(ctx.activePolls.get(poll2Id).pinned, false);
     });
 
     it('unpins on cancelOrDeletePoll, shows pin state in status/schedule cards, and handles pin failures gracefully', async () => {
@@ -607,13 +395,12 @@ describe('Poll Pinning Support', () => {
           days: 'everyday',
           courtsStrategy: 'none',
           pin: true,
-          pinCount: 2,
           pinDuration: 86400
         }
       });
       const [, sched] = [...ctx.recurringPolls.entries()][0];
       const card = recurringPollsModule.formatRecurringScheduleCard(sched);
-      assert.match(card, /Pin Poll:\* Yes \(keep latest 2 pinned, duration: 24h\)/);
+      assert.match(card, /Pin Poll:\* Yes \(24h\)/);
 
       await recurringPollsModule.checkAndPostRecurringPolls({
         sock,
@@ -624,12 +411,12 @@ describe('Poll Pinning Support', () => {
         getTargetGroupJid: () => groupJid,
         customSanJoseParts: { year: 2026, month: 5, day: 10, hour: 8, minute: 5, second: 0 }
       });
-      const pollId = sched.pinnedInstances[0].pollId;
+      const [pollId] = [...ctx.activePolls.keys()];
 
       const statusOut = pollCommands.pollStatusText(groupJid, { targetId: pollId }, ctx);
       assert.match(statusOut, /Pinned: Yes \(24h\)/);
 
-      // Cancel/delete unpins first and cleans pinnedInstances
+      // Cancel/delete unpins first
       const beforeCancel = sock.sent.length;
       await pollCommands.cancelOrDeletePoll(sock, groupJid, pollId, ctx);
       const cancelOps = sock.sent.slice(beforeCancel);
@@ -637,7 +424,6 @@ describe('Poll Pinning Support', () => {
       const delIdx = cancelOps.findIndex((s) => s.content?.delete?.id === pollId);
       assert.ok(unpinIdx >= 0);
       assert.ok(delIdx > unpinIdx);
-      assert.equal(sched.pinnedInstances.length, 0);
 
       // Resilient pin error doesn't crash poll creation
       const failPinSock = createMockSock({ failPinSend: true });
@@ -712,6 +498,135 @@ describe('Poll Pinning Support', () => {
       );
       assert.match(manReply, /Pin: \*Yes/);
       assert.equal(ctx.activePolls.get(manualId).pinned, true);
+    });
+
+    it('automatically unpins polls at 10 PM PT on play day (active, resolved, multi-time, late-night, untimed, and reconnect)', async () => {
+      const sock = createMockSock();
+      const ctx = createContext();
+      const { createSanJoseDate } = require('../lib/pollTime');
+
+      // 7:00 PM PT on Dec 10, 2026 -> unpins at 10:00 PM PT Dec 10, 2026
+      const day1Morning = createSanJoseDate(2026, 11, 10, 8, 0, 0).getTime();
+      const day1Play = createSanJoseDate(2026, 11, 10, 19, 0, 0).getTime();
+      const day1TenPm = createSanJoseDate(2026, 11, 10, 22, 0, 0).getTime();
+      // 10:30 PM PT on Dec 10, 2026 -> stays pinned until 10:30 PM PT (after 10 PM PT)
+      const day1LatePlay = createSanJoseDate(2026, 11, 10, 22, 30, 0).getTime();
+      // Multi-day multi-time poll: Dec 10 4:00 PM PT and Dec 11 9:00 AM PT -> unpins Dec 11 10:00 PM PT
+      const day2Play = createSanJoseDate(2026, 11, 11, 9, 0, 0).getTime();
+      const day2TenPm = createSanJoseDate(2026, 11, 11, 22, 0, 0).getTime();
+
+      ctx.activePolls.set('p_single', {
+        remoteJid: groupJid,
+        status: 'active',
+        name: 'Single 7pm',
+        playAt: new Date(day1Play).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_single', fromMe: true }
+      });
+
+      ctx.activePolls.set('p_resolved', {
+        remoteJid: groupJid,
+        status: 'resolved',
+        name: 'Resolved 7pm',
+        playAt: new Date(day1Play).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_resolved', fromMe: true }
+      });
+
+      ctx.activePolls.set('p_multi_same_day', {
+        remoteJid: groupJid,
+        type: 'multi_time',
+        status: 'active',
+        name: 'Multi Same-Day 8am / 7pm',
+        playAt: new Date(day1Morning).toISOString(),
+        latestPlayAt: new Date(day1Play).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_multi_same_day', fromMe: true }
+      });
+
+      ctx.activePolls.set('p_multi_multiday', {
+        remoteJid: groupJid,
+        type: 'multi_time',
+        status: 'active',
+        name: 'Multi Day Dec 10 7pm / Dec 11 9am',
+        playAt: new Date(day1Play).toISOString(),
+        latestPlayAt: new Date(day2Play).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_multi_multiday', fromMe: true }
+      });
+
+      ctx.activePolls.set('p_late', {
+        remoteJid: groupJid,
+        status: 'active',
+        name: 'Late 10:30pm',
+        playAt: new Date(day1LatePlay).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_late', fromMe: true }
+      });
+
+      // Immediately after 7:00 PM PT play time (e.g. 7:05 PM PT): expires status in cleanup, but does NOT unpin yet
+      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1Play + 5 * 60 * 1000);
+      assert.equal(ctx.activePolls.get('p_single').status, 'expired');
+      assert.equal(ctx.activePolls.get('p_single').pinned, true);
+      const before10Pm = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm - 60 * 1000);
+      assert.deepEqual(before10Pm, []);
+      assert.equal(ctx.activePolls.get('p_single').pinned, true);
+      assert.equal(ctx.activePolls.get('p_resolved').pinned, true);
+      assert.equal(ctx.activePolls.get('p_multi_same_day').pinned, true);
+      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+      assert.equal(ctx.activePolls.get('p_late').pinned, true);
+
+      // Without socket at 10:00 PM PT: keeps pinned: true so it retries once connected
+      const disconnectedRes = await pollCommands.unpinExpiredPolls(null, ctx, day1TenPm + 1000);
+      assert.deepEqual(disconnectedRes, []);
+      assert.equal(ctx.activePolls.get('p_single').pinned, true);
+
+      // At 10:01 PM PT on Dec 10: unpins p_single, p_resolved, and p_multi_same_day; keeps p_late (10:30 PM) & p_multi_multiday (Dec 11) pinned
+      const afterDay1TenPm = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm + 60 * 1000);
+      assert.deepEqual(afterDay1TenPm.sort(), ['p_multi_same_day', 'p_resolved', 'p_single']);
+      assert.equal(ctx.activePolls.get('p_single').pinned, false);
+      assert.equal(ctx.activePolls.get('p_resolved').pinned, false);
+      assert.equal(ctx.activePolls.get('p_multi_same_day').pinned, false);
+      assert.equal(ctx.activePolls.get('p_late').pinned, true);
+      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+
+      const unpinOpsT1 = sock.sent.filter((s) => s.content?.pin && s.content?.type === 2).map((s) => s.content.pin.id);
+      assert.deepEqual(unpinOpsT1.sort(), ['p_multi_same_day', 'p_resolved', 'p_single']);
+
+      // Re-running at 10:02 PM PT doesn't send duplicate unpins
+      const repeatT1 = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm + 2 * 60 * 1000);
+      assert.deepEqual(repeatT1, []);
+
+      // At 10:31 PM PT on Dec 10: unpins p_late; p_multi_multiday remains pinned
+      const afterLate = await pollCommands.unpinExpiredPolls(sock, ctx, day1LatePlay + 60 * 1000);
+      assert.deepEqual(afterLate, ['p_late']);
+      assert.equal(ctx.activePolls.get('p_late').pinned, false);
+      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+
+      // On Dec 11 at 9:05 AM PT (right after 2nd slot): still pinned until 10 PM PT on Dec 11
+      const afterDay2Slot = await pollCommands.unpinExpiredPolls(sock, ctx, day2Play + 5 * 60 * 1000);
+      assert.deepEqual(afterDay2Slot, []);
+      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+
+      // At 10:00 PM PT on Dec 11: unpins p_multi_multiday
+      const afterDay2TenPm = await pollCommands.unpinExpiredPolls(sock, ctx, day2TenPm + 1000);
+      assert.deepEqual(afterDay2TenPm, ['p_multi_multiday']);
+      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, false);
+
+      // Also works synchronously via cleanupExpiredPolls when context.botSock is set
+      ctx.activePolls.set('p_cleanup', {
+        remoteJid: groupJid,
+        status: 'active',
+        name: 'Cleanup Unpin',
+        playAt: new Date(day1Play).toISOString(),
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_cleanup', fromMe: true }
+      });
+      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1TenPm + 1000);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(ctx.activePolls.get('p_cleanup').status, 'expired');
+      assert.equal(ctx.activePolls.get('p_cleanup').pinned, false);
+      assert.ok(sock.sent.some((s) => s.content?.pin?.id === 'p_cleanup' && s.content?.type === 2));
     });
   });
 });

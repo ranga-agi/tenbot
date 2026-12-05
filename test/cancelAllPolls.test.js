@@ -67,8 +67,7 @@ describe('!cancelallpolls / !deleteallpolls', () => {
       id: 'rec_1',
       remoteJid: 'groupA@g.us',
       matchDisplay: '7:00 PM',
-      pin: true,
-      pinnedInstances: [{ pollId: 'pA1', remoteJid: 'groupA@g.us', messageKey: { remoteJid: 'groupA@g.us', id: 'pA1', fromMe: true } }]
+      pin: true
     });
 
     ctx.activePolls.set('pA1', {
@@ -109,9 +108,8 @@ describe('!cancelallpolls / !deleteallpolls', () => {
     assert.equal(ctx.latestPollIdByChat.has('groupA@g.us'), false);
     assert.equal(ctx.latestPollIdByChat.get('groupB@g.us'), 'pB1');
 
-    // Recurring schedule remains, pinnedInstances cleaned
+    // Recurring schedule remains untouched
     assert.equal(ctx.recurringPolls.has('rec_1'), true);
-    assert.equal(ctx.recurringPolls.get('rec_1').pinnedInstances.length, 0);
 
     // Unpin happened before delete for pA1, and pA2 deleted, and nothing sent to groupB
     const groupASent = sock.sent.filter((s) => s.jid === 'groupA@g.us');

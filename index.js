@@ -1061,6 +1061,9 @@ if (require.main === module) {
       pollCommands.checkAndSendPollReminders(botSock, getPollContext());
       pollCommands.checkCourtReleases(botSock, getPollContext());
       pollCommands.checkPendingLineupGenerations(botSock, getPollContext());
+      pollCommands.unpinExpiredPolls(botSock, getPollContext()).catch((err) => {
+        console.error('[poll] Error in expired poll unpin sweep:', err.message);
+      });
       weather.checkAndSendPollWeatherAlerts(botSock, getPollContext()).catch((err) => {
         console.error('[weather-alert] Error in sweep:', err.message);
       });
