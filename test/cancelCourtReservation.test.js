@@ -116,6 +116,58 @@ describe('SCVCC cancelCourtReservation & poll release failure notifications', ()
       const resStylesheetHtml = await scvcc.cancelCourtReservation('195231', TEST_GROUP_JID);
       assert.equal(resStylesheetHtml.success, false);
       assert.doesNotMatch(resStylesheetHtml.message, /style sheets/i);
+
+      // Telerik RadStyleSheetManager boilerplate inside an AJAX delta must also be ignored:
+      // 1) With ReturnbookingTime -> succeeds immediately
+      const telerikScript = "if (document.styleSheets.length > 31) alert('Error: The maximum number of style sheets on the page (31) has been reached. The browser will not load these excessive style sheets. Please consider combining external style sheets to reduce the total style sheet count.');";
+      scvcc.authFetch = async (url, options) => {
+        if (options?.method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => `1|#||4|120|scriptBlock|ScriptContentNoTags|${telerikScript}|4|28|pageRedirect||%2fdialog.aspx%3fp%3drbmPop%26tt%3dReturnbookingTime(195294)|`
+          };
+        }
+        return { ok: true, status: 200, text: async () => dialogWithCancelBtn };
+      };
+      const resStylesheetDeltaOk = await scvcc.cancelCourtReservation('195294', TEST_GROUP_JID);
+      assert.equal(resStylesheetDeltaOk.success, true);
+
+      // 2) With GetRadWindow().close() + Telerik boilerplate -> verifies GET and succeeds if gone
+      let deltaGetCount = 0;
+      scvcc.authFetch = async (url, options) => {
+        if (options?.method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => `1|#||4|200|scriptBlock|ScriptContentNoTags|${telerikScript} GetRadWindow().close();|`
+          };
+        }
+        deltaGetCount++;
+        if (deltaGetCount === 1) {
+          return { ok: true, status: 200, text: async () => dialogWithCancelBtn };
+        }
+        return { ok: true, status: 200, text: async () => '<html><body>Reservation not found</body></html>' };
+      };
+      const resStylesheetVerifyOk = await scvcc.cancelCourtReservation('195294', TEST_GROUP_JID);
+      assert.equal(resStylesheetVerifyOk.success, true);
+      assert.equal(deltaGetCount, 2);
+
+      // 3) With Telerik boilerplate followed by a real server alert -> surfaces the real error, not stylesheet count
+      scvcc.authFetch = async (url, options) => {
+        if (options?.method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => `1|#||4|200|scriptBlock|ScriptContentNoTags|${telerikScript} alert('Cannot cancel within 4 hours of play.');|`
+          };
+        }
+        return { ok: true, status: 200, text: async () => dialogWithCancelBtn };
+      };
+      const resRealAfterBoilerplate = await scvcc.cancelCourtReservation('195294', TEST_GROUP_JID);
+      assert.equal(resRealAfterBoilerplate.success, false);
+      assert.match(resRealAfterBoilerplate.message, /Cannot cancel within 4 hours of play/);
+      assert.doesNotMatch(resRealAfterBoilerplate.message, /style sheets/i);
     });
 
     it('returns success: false on HTTP 500, empty POST body, or expired login redirect', async () => {
