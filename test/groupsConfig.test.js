@@ -1,5 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { GROUPS_FILE } = require('../lib/paths');
 const {
   normalizeBookingPlayerLists,
   parseBookingSchedule,
@@ -26,6 +28,13 @@ const {
   parseRecurringPostGraceMinutes,
   normalizeRecurringPostGraceMinutes,
   getRecurringPostGraceMinutes,
+  DEFAULT_PLAY_DURATION_MINUTES,
+  parsePlayDuration,
+  normalizePlayDuration,
+  getPlayDuration,
+  getConfiguredPlayDuration,
+  resolveBookingDurationFromPlayDuration,
+  getDefaultBookingDuration,
   addGroup,
   removeGroup,
   getSuperAdminLids
@@ -468,6 +477,131 @@ describe('groupsConfig', () => {
         }
       } finally {
         saveRawConfig(origConfig);
+      }
+    });
+  });
+
+  describe('playDuration in groupsConfig and groupCommands', () => {
+    it('should parse, normalize, inherit defaults, derive booking duration, update, format, validate, reset, and ignore sessionDuration/bookingDuration', async () => {
+      assert.equal(DEFAULT_PLAY_DURATION_MINUTES, 90);
+      assert.equal(parsePlayDuration(90), 90);
+      assert.equal(parsePlayDuration(120), 120);
+      assert.equal(parsePlayDuration('90m'), 90);
+      assert.equal(parsePlayDuration('1.5h'), 90);
+      assert.equal(parsePlayDuration('2 hours'), 120);
+      assert.equal(parsePlayDuration('1h 30m'), 90);
+      assert.equal(parsePlayDuration('two hours'), 120);
+      assert.equal(parsePlayDuration('default'), null);
+      assert.equal(parsePlayDuration('reset'), null);
+      assert.equal(parsePlayDuration(null), null);
+      assert.equal(parsePlayDuration(0), undefined);
+      assert.equal(parsePlayDuration(-15), undefined);
+      assert.equal(parsePlayDuration(10), undefined);
+      assert.equal(parsePlayDuration(800), undefined);
+      assert.equal(parsePlayDuration('invalid'), undefined);
+      assert.equal(normalizePlayDuration('bad', 90), 90);
+
+      const origExists = fs.existsSync(GROUPS_FILE);
+      const origContent = origExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+      try {
+        const groupJid = '120363000000099999@g.us';
+        saveRawConfig({
+          defaults: {
+            sport: 'tennis',
+            courtBookingEnabled: true
+          },
+          groups: {
+            [groupJid]: {
+              name: 'PlayDurationTestGroup',
+              courtBookingEnabled: true,
+              sessionDuration: 180,
+              bookingDuration: 60
+            }
+          }
+        });
+
+        // Default fallback when unset (and sessionDuration is not supported)
+        assert.equal(getPlayDuration(groupJid), 90);
+        assert.equal(getConfiguredPlayDuration(groupJid), null);
+        assert.equal(getGroupConfig(groupJid).playDuration, 90);
+        assert.equal(getGroupConfig(groupJid).playDurationConfigured, false);
+        assert.equal(getGroupConfig(groupJid).bookingDuration, undefined);
+        assert.equal(getDefaultBookingDuration(groupJid), 90);
+
+        // Global defaults inheritance
+        saveRawConfig({
+          defaults: {
+            sport: 'tennis',
+            playDuration: 150
+          },
+          groups: {
+            [groupJid]: {
+              name: 'PlayDurationTestGroup',
+              courtBookingEnabled: true
+            }
+          }
+        });
+        assert.equal(getPlayDuration(groupJid), 150);
+        assert.equal(getConfiguredPlayDuration(groupJid), 150);
+        assert.equal(getDefaultBookingDuration(groupJid), 120);
+        assert.equal(resolveBookingDurationFromPlayDuration(60), 60);
+        assert.equal(resolveBookingDurationFromPlayDuration(45), 30);
+        assert.equal(resolveBookingDurationFromPlayDuration(105), 90);
+        assert.match(formatAllGroupsConfig(), /• Play Duration: 150 mins/);
+
+        // Group override via updateGroupConfig & canonical key normalization
+        updateGroupConfig('PlayDurationTestGroup', { defaultPlayDuration: '2h' });
+        assert.equal(getPlayDuration(groupJid), 120);
+        assert.equal(getConfiguredPlayDuration(groupJid), 120);
+        assert.equal(loadRawConfig().groups[groupJid].defaultPlayDuration, undefined);
+        assert.equal(loadRawConfig().groups[groupJid].playDuration, 120);
+        assert.equal(getDefaultBookingDuration(groupJid), 120);
+        assert.match(formatGroupConfig('PlayDurationTestGroup'), /\*Play Duration:\* 120 mins/);
+
+        // Invalid value rejection
+        assert.throws(() => updateGroupConfig('PlayDurationTestGroup', { playDuration: '5' }), /Invalid play duration/);
+        assert.throws(() => updateGroupConfig('PlayDurationTestGroup', { playDuration: 'abc' }), /Invalid play duration/);
+
+        // Reset to inherited / default
+        updateGroupConfig('PlayDurationTestGroup', { playDuration: 'default' });
+        assert.equal(loadRawConfig().groups[groupJid].playDuration, undefined);
+        assert.equal(getPlayDuration(groupJid), 150);
+
+        // bookingDuration in updateGroupConfig / addGroup is ignored (not stored)
+        updateGroupConfig('PlayDurationTestGroup', { bookingDuration: '60m', playDuration: '60m' });
+        assert.equal(loadRawConfig().groups[groupJid].bookingDuration, undefined);
+        assert.equal(loadRawConfig().groups[groupJid].playDuration, 60);
+        assert.equal(getDefaultBookingDuration(groupJid), 60);
+        updateGroupConfig('PlayDurationTestGroup', { playDuration: 'default' });
+
+        // addGroup with playDuration (and verifying sessionDuration is ignored)
+        const tempJid = '999999999999888@g.us';
+        addGroup(tempJid, { name: 'AddedPlayGroup', playDuration: '1h 45m' });
+        assert.equal(getPlayDuration(tempJid), 105);
+        assert.equal(getConfiguredPlayDuration(tempJid), 105);
+        removeGroup(tempJid);
+
+        addGroup(tempJid, { name: 'IgnoredSessionGroup', sessionDuration: '2h', bookingDuration: '60m' });
+        assert.equal(loadRawConfig().groups[tempJid].playDuration, undefined);
+        assert.equal(loadRawConfig().groups[tempJid].bookingDuration, undefined);
+        removeGroup(tempJid);
+
+        // !setgroupconfig and update_group_config tool
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig PlayDurationTestGroup playDuration=180', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Play Duration:\* 180 mins/);
+          assert.equal(getConfiguredPlayDuration(groupJid), 180);
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'PlayDurationTestGroup', playDuration: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Play Duration:\* 150 mins/);
+          assert.equal(loadRawConfig().groups[groupJid].playDuration, undefined);
+        }
+      } finally {
+        if (origExists) fs.writeFileSync(GROUPS_FILE, origContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
       }
     });
   });

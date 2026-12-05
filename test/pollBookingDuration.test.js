@@ -1,13 +1,16 @@
 process.env.NODE_ENV = 'test';
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 
+const { GROUPS_FILE } = require('../lib/paths');
 const pollTime = require('../lib/pollTime');
 const groupsConfig = require('../lib/groupsConfig');
 const scvcc = require('../lib/scvcc');
 const recurringPollsModule = require('../lib/recurringPolls');
 const recurringCommands = require('../lib/commands/recurringCommands');
 const pollCommands = require('../lib/commands/poll');
+const courtCommands = require('../lib/commands/courtCommands');
 const { parseBookPollCourtsArgs, handleBookPollCourts, preBookCourtsForMatch, handleOnDemandCourtBooking } = require('../lib/commands/poll/courts');
 
 describe('Poll & Recurring Booking Duration Support', () => {
@@ -56,32 +59,49 @@ describe('Poll & Recurring Booking Duration Support', () => {
     });
   });
 
-  describe('groupsConfig bookingDuration support', () => {
-    let origConfig;
+  describe('groupsConfig playDuration -> booking duration default', () => {
+    const testGroupJid = '120363403838804497@g.us';
+    let origExists;
+    let origContent;
     beforeEach(() => {
-      origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      origExists = fs.existsSync(GROUPS_FILE);
+      origContent = origExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+      groupsConfig.saveRawConfig({
+        defaults: { sport: 'tennis', courtBookingEnabled: true },
+        groups: {
+          [testGroupJid]: {
+            name: 'Bot-testing',
+            sport: 'tennis',
+            courtBookingEnabled: true,
+            courtConfig: 'SCVCC'
+          }
+        }
+      });
     });
     afterEach(() => {
-      groupsConfig.saveRawConfig(origConfig);
+      if (origExists) fs.writeFileSync(GROUPS_FILE, origContent, 'utf-8');
+      else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+      groupsConfig.reloadConfig();
     });
 
-    it('reads default, sets per-group bookingDuration, formats it, and resets to default', () => {
-      const testGroupJid = groupsConfig.getGroupJid('Bot-testing');
-      assert.ok(testGroupJid);
+    it('derives default booking duration from playDuration and ignores bookingDuration in group config', () => {
+      assert.equal(groupsConfig.getDefaultBookingDuration(testGroupJid), 90);
 
-      const updateRes = groupsConfig.updateGroupConfig('Bot-testing', { bookingDuration: '60m' });
+      const updateRes = groupsConfig.updateGroupConfig('Bot-testing', { playDuration: '60m', bookingDuration: '120m' });
       assert.ok(updateRes);
-      assert.equal(updateRes.bookingDuration, 60);
-      assert.equal(groupsConfig.getBookingDuration(testGroupJid), 60);
-      assert.equal(groupsConfig.getGroupConfig(testGroupJid).bookingDuration, 60);
+      assert.equal(updateRes.playDuration, 60);
+      assert.equal(updateRes.bookingDuration, undefined);
+      assert.equal(groupsConfig.getDefaultBookingDuration(testGroupJid), 60);
+      assert.equal(groupsConfig.getGroupConfig(testGroupJid).bookingDuration, undefined);
 
-      const formatted = groupsConfig.formatGroupConfig('Bot-testing');
-      assert.match(formatted, /Booking Duration:\*\s*60 mins/);
+      groupsConfig.updateGroupConfig('Bot-testing', { playDuration: '150m' });
+      assert.equal(groupsConfig.getDefaultBookingDuration(testGroupJid), 120);
 
-      const clearRes = groupsConfig.updateGroupConfig('Bot-testing', { bookingDuration: 'default' });
+      const clearRes = groupsConfig.updateGroupConfig('Bot-testing', { playDuration: 'default' });
       assert.ok(clearRes);
-      assert.equal(clearRes.bookingDuration, undefined);
-      assert.equal(groupsConfig.loadRawConfig().groups[testGroupJid].bookingDuration, undefined);
+      assert.equal(clearRes.playDuration, undefined);
+      assert.equal(groupsConfig.loadRawConfig().groups[testGroupJid].playDuration, undefined);
+      assert.equal(groupsConfig.getDefaultBookingDuration(testGroupJid), 90);
     });
   });
 
@@ -143,7 +163,8 @@ describe('Poll & Recurring Booking Duration Support', () => {
     let origGetBookings;
     let origBookCourt;
     let origModifyCourt;
-    let origConfig;
+    let origExists;
+    let origContent;
     let bookCalls;
     let modifyCalls;
 
@@ -169,7 +190,19 @@ describe('Poll & Recurring Booking Duration Support', () => {
       origGetBookings = scvcc.getCourtBookings;
       origBookCourt = scvcc.bookCourt;
       origModifyCourt = scvcc.modifyCourtBooking;
-      origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      origExists = fs.existsSync(GROUPS_FILE);
+      origContent = origExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+      groupsConfig.saveRawConfig({
+        defaults: { sport: 'tennis', courtBookingEnabled: true },
+        groups: {
+          [testChatId]: {
+            name: 'Bot-testing',
+            sport: 'tennis',
+            courtBookingEnabled: true,
+            courtConfig: 'SCVCC'
+          }
+        }
+      });
       bookCalls = [];
       modifyCalls = [];
 
@@ -181,10 +214,13 @@ describe('Poll & Recurring Booking Duration Support', () => {
       });
       scvcc.getCourtBookings = async () => ({ bookings: [] });
       scvcc.bookCourt = async (opts) => {
-        if ((opts.minAvailableMinutes || 90) > 60) {
+        const reqMins = opts.minAvailableMinutes !== undefined && opts.minAvailableMinutes !== null
+          ? opts.minAvailableMinutes
+          : (opts.duration ? parseInt(String(opts.duration).match(/\d+/)?.[0] || '90', 10) : 90);
+        if (reqMins > 60) {
           return {
             success: false,
-            message: `No court available with at least ${opts.minAvailableMinutes} minutes open.`
+            message: `No court available with at least ${reqMins} minutes open.`
           };
         }
         bookCalls.push(opts);
@@ -215,7 +251,9 @@ describe('Poll & Recurring Booking Duration Support', () => {
       scvcc.getCourtBookings = origGetBookings;
       scvcc.bookCourt = origBookCourt;
       scvcc.modifyCourtBooking = origModifyCourt;
-      groupsConfig.saveRawConfig(origConfig);
+      if (origExists) fs.writeFileSync(GROUPS_FILE, origContent, 'utf-8');
+      else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+      groupsConfig.reloadConfig();
     });
 
     it('accepts a 60-minute court in createMatchPoll when bookingDuration=60 and rejects it under default 90', async () => {
@@ -259,7 +297,7 @@ describe('Poll & Recurring Booking Duration Support', () => {
 
     it('follows precedence: poll override > schedule > group default > 90', async () => {
       const sock = createMockSock();
-      groupsConfig.updateGroupConfig('Bot-testing', { bookingDuration: 120 });
+      groupsConfig.updateGroupConfig('Bot-testing', { playDuration: 120 });
 
       const recurringPolls = new Map([
         ['rec_prec', { id: 'rec_prec', remoteJid: testChatId, bookingDuration: 60 }]
@@ -298,6 +336,41 @@ describe('Poll & Recurring Booking Duration Support', () => {
       );
       assert.ok(resExplicit.err);
       assert.equal(resExplicit.noCourtsAvailable, true);
+
+      // Without poll or schedule override, group playDuration=60 wins over default 90
+      groupsConfig.updateGroupConfig('Bot-testing', { playDuration: 60 });
+      const ctxGroup60 = {
+        activePolls: new Map(),
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {}
+      };
+      const resGroup60 = await pollCommands.createMatchPoll(
+        sock, testChatId, 4, 'Tomorrow 9am', 'tomorrow', '9am',
+        'Admin', 'admin@s.whatsapp.net', true, null, false, true, false,
+        true, false, false, null, null, 'none', null, null, null, null,
+        ctxGroup60, { courtsStrategy: 'lookup' }
+      );
+      assert.equal(resGroup60.err, null);
+      assert.equal(resGroup60.bookingDuration, 60);
+    });
+
+    it('uses configured group playDuration as default duration in direct !bookcourt / book_court', async () => {
+      const sock = createMockSock();
+      groupsConfig.updateGroupConfig('Bot-testing', { playDuration: 60 });
+
+      const res = await courtCommands.executeCourtTool(
+        sock,
+        'book_court',
+        { date: 'tomorrow', time: '9am', players: ['Alice', 'Bob', 'Charlie', 'Dave'] },
+        'Admin',
+        testChatId,
+        'admin@s.whatsapp.net',
+        {}
+      );
+      assert.match(res || '', /Could not complete court booking|Court 1|booked/i);
+      assert.equal(bookCalls.length, 1);
+      assert.equal(bookCalls[0].duration, '60 Minutes');
     });
 
     it('passes bookingDuration in createMultiTimePoll', async () => {

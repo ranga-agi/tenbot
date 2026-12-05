@@ -1523,4 +1523,90 @@ describe('weather hourly infographic & poll integration', () => {
     assert.equal(intlForecast.hourly[0].temp, 41);
     assert.equal(intlForecast.hourly[0].windDirLabel, 'W');
   });
+
+  it('uses group playDuration for poll, recurring, and single-time weather play windows (defaulting to 90 mins)', () => {
+    const fs = require('node:fs');
+    const { GROUPS_FILE } = require('../lib/paths');
+    const origExists = fs.existsSync(GROUPS_FILE);
+    const origContent = origExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+    try {
+      const groupJid = '120363000000077777@g.us';
+      const otherJid = '120363000000088888@g.us';
+      groupsConfig.saveRawConfig({
+        defaults: {},
+        groups: {
+          [groupJid]: { name: 'TwoHourGroup', playDuration: 120 },
+          [otherJid]: { name: 'DefaultDurationGroup' }
+        }
+      });
+
+      const nowMs = new Date('2026-12-01T14:00:00-08:00').getTime();
+      const forecast = createMockForecast();
+
+      // 1. Poll with standard default bookingDuration: 90 in TwoHourGroup uses configured playDuration (120 mins)
+      const activePolls = new Map([
+        ['p_two_hr', {
+          remoteJid: groupJid,
+          title: 'Evening Hit',
+          status: 'active',
+          bookingDuration: 90,
+          playAt: '2026-12-01T19:00:00-08:00'
+        }],
+        ['p_default_90', {
+          remoteJid: otherJid,
+          title: 'Default Hit',
+          status: 'active',
+          playAt: '2026-12-01T19:00:00-08:00'
+        }]
+      ]);
+
+      const twoHrWindows = weather.extractPollPlayWindows(activePolls, groupJid, { nowMs });
+      assert.equal(twoHrWindows.length, 1);
+      assert.equal(twoHrWindows[0].durationMins, 120);
+      assert.equal(twoHrWindows[0].timeLabel, '7:00 PM – 9:00 PM');
+
+      const defaultWindows = weather.extractPollPlayWindows(activePolls, otherJid, { nowMs });
+      assert.equal(defaultWindows.length, 1);
+      assert.equal(defaultWindows[0].durationMins, 90);
+      assert.equal(defaultWindows[0].timeLabel, '7:00 PM – 8:30 PM');
+
+      // 2. Recurring uncreated window uses group playDuration (120 mins)
+      const recurringPolls = new Map([
+        ['rec_two_hr', {
+          id: 'rec_two_hr',
+          remoteJid: groupJid,
+          title: 'Tue Night',
+          matchHour: 18,
+          matchMinute: 0,
+          bookingDuration: 90,
+          daysList: [2],
+          enabled: true
+        }]
+      ]);
+      const recWindows = weather.extractRecurringPlayWindows(recurringPolls, groupJid, {
+        nowMs,
+        forecastDateKeys: ['2026-12-01']
+      });
+      assert.equal(recWindows.length, 1);
+      assert.equal(recWindows[0].durationMins, 120);
+      assert.equal(recWindows[0].timeLabel, '6:00 PM – 8:00 PM');
+
+      // 3. buildHourlyWeatherView highlights configured 150-min single-time query (!weather 6pm)
+      groupsConfig.updateGroupConfig(groupJid, { playDuration: 150 });
+      const parsedSingle = weather.parseWeatherQuery('6pm', new Date(nowMs));
+      const singleView = weather.buildHourlyWeatherView(forecast, {
+        chatId: groupJid,
+        timeRange: parsedSingle.timeRange,
+        nowMs
+      });
+      assert.equal(singleView.pollWindows[0].durationMins, 150);
+      assert.equal(singleView.pollWindows[0].timeLabel, '6:00 PM – 8:30 PM');
+      assert.deepEqual(singleView.hours.filter((h) => h.inPlayWindow).map((h) => h.hour), [18, 19, 20]);
+    } finally {
+      if (origExists) fs.writeFileSync(GROUPS_FILE, origContent, 'utf-8');
+      else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+      groupsConfig.reloadConfig();
+    }
+  });
 });
