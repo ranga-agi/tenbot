@@ -152,6 +152,44 @@ describe('Poll Pinning Support', () => {
       assert.equal(mi2.targetId, 'rec_1');
       assert.equal(mi2.updates.pin, false);
     });
+
+    it('parses unpinAtClosingTime flags, NL phrases, and play-end overrides without triggering --no-pin or postTime', () => {
+      const c1 = pollCommands.parsePollCreationText('!poll 4 tomorrow 7pm --unpin-at-closing-time');
+      assert.equal(c1.unpinAtClosingTime, true);
+      assert.equal(c1.pin, true);
+      assert.equal(c1.postTime, null);
+      assert.equal(c1.size, 4);
+
+      const c2 = pollCommands.parsePollCreationText('!poll 4 tomorrow 7pm unpin at court closing time');
+      assert.equal(c2.unpinAtClosingTime, true);
+      assert.equal(c2.pin, true);
+      assert.equal(c2.postTime, null);
+
+      const c3 = pollCommands.parsePollCreationText('!poll 4 tomorrow 7pm --no-pin --unpin-at=closing');
+      assert.equal(c3.unpinAtClosingTime, true);
+      assert.equal(c3.pin, false);
+
+      const c4 = pollCommands.parsePollCreationText('!poll 4 tomorrow 7pm --pin --no-unpin-at-closing-time');
+      assert.equal(c4.unpinAtClosingTime, false);
+      assert.equal(c4.pin, true);
+
+      const r1 = recurringPollsModule.parseRecurringPollText('!recurringpoll 4 7pm weekdays --unpin-at-court-closing');
+      assert.equal(r1.unpinAtClosingTime, true);
+      assert.equal(r1.pin, true);
+
+      const mr1 = recurringPollsModule.parseRecurringPollText('!modifyrecurringpoll rec_1 --unpin-at=play-end');
+      assert.equal(mr1.updates.unpinAtClosingTime, false);
+      assert.equal(mr1.updates.pin, undefined);
+
+      const mi1 = pollCommands.parseModifyInstanceCommand('!modifyinstance rec_1 keep pinned until court closing');
+      assert.equal(mi1.targetId, 'rec_1');
+      assert.equal(mi1.updates.unpinAtClosingTime, true);
+      assert.equal(mi1.updates.pin, true);
+
+      const mi2 = pollCommands.parseModifyInstanceCommand('!modifyinstance rec_1 --no-unpin-at-closing-time');
+      assert.equal(mi2.updates.unpinAtClosingTime, false);
+      assert.equal(mi2.updates.pin, undefined);
+    });
   });
 
   describe('single, multi-time, simulation, and scheduled one-time poll pinning', () => {
@@ -500,136 +538,335 @@ describe('Poll Pinning Support', () => {
       assert.equal(ctx.activePolls.get(manualId).pinned, true);
     });
 
-    it('automatically unpins polls at 10 PM PT on play day (active, resolved, multi-time, late-night, untimed, and reconnect)', async () => {
+    it('supports unpinAtClosingTime across !poll, !simulatepoll, !modifyinstance, recurring schedules, and AI tools', async () => {
+      const sock = createMockSock();
+      const ctx = createContext();
+
+      // 1. !poll --unpin-at-closing-time
+      await pollCommands.handleDirectPollCreation(
+        sock,
+        groupJid,
+        'Admin',
+        adminMsg(groupJid),
+        pollCommands.parsePollCreationText('!poll 4 tomorrow 7pm --unpin-at-closing-time --pin-duration=24h'),
+        { isCommand: true },
+        ctx
+      );
+      const createdId = [...ctx.activePolls.keys()][0];
+      assert.equal(ctx.activePolls.get(createdId).pinned, true);
+      assert.equal(ctx.activePolls.get(createdId).unpinAtClosingTime, true);
+
+      const statusClosing = pollCommands.pollStatusText(groupJid, { targetId: createdId }, ctx);
+      assert.match(statusClosing, /Pinned: Yes \(24h\) — unpins at court closing/);
+
+      // 2. !modifyinstance toggles unpinAtClosingTime off in-place without unpinning
+      const modOff = await pollCommands.handleModifyPollInstance(
+        sock, groupJid, 'Admin', 'admin@s.whatsapp.net', createdId,
+        pollCommands.parseModifyInstanceCommand('!modifyinstance ' + createdId + ' --no-unpin-at-closing-time').updates,
+        ctx
+      );
+      assert.match(modOff, /Unpin timing: \*After play completed \(default\)\*/);
+      assert.equal(ctx.activePolls.get(createdId).pinned, true);
+      assert.equal(ctx.activePolls.get(createdId).unpinAtClosingTime, undefined);
+
+      // Structural change preserves unpinAtClosingTime when toggled back on
+      await pollCommands.handleModifyPollInstance(
+        sock, groupJid, 'Admin', 'admin@s.whatsapp.net', createdId, { unpinAtClosingTime: true }, ctx
+      );
+      const structReply = await pollCommands.handleModifyPollInstance(
+        sock, groupJid, 'Admin', 'admin@s.whatsapp.net', createdId, { size: 8 }, ctx
+      );
+      assert.match(structReply, /Pinned:\* Yes \(24h, unpins at court closing\)/);
+      const newCreatedId = [...ctx.activePolls.keys()][0];
+      assert.equal(ctx.activePolls.get(newCreatedId).unpinAtClosingTime, true);
+
+      // 3. !simulatepoll shows closing vs after play
+      const simClosing = await pollCommands.handleDirectPollCreation(
+        sock,
+        groupJid,
+        'Admin',
+        adminMsg(groupJid),
+        pollCommands.parsePollCreationText('!simulatepoll 4 tomorrow 7pm --courts-strategy=none --unpin-at-closing-time'),
+        { isCommand: true, isSimulation: true },
+        ctx
+      );
+      assert.match(simClosing, /Pin Poll:\* Yes — unpins at court closing/);
+
+      // 4. Recurring schedule creation, card, auto-post, and modifyRecurringPoll sync
+      const schedReply = await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls: ctx.recurringPolls,
+        persistPolls: ctx.persistPolls,
+        targetChatId: groupJid,
+        sender: 'Admin',
+        senderJid: 'admin@s.whatsapp.net',
+        params: {
+          size: 4,
+          matchTime: '7pm',
+          postTime: '8am',
+          days: 'everyday',
+          courtsStrategy: 'none',
+          unpinAtClosingTime: true
+        }
+      });
+      assert.match(schedReply, /Pin Poll:\* Yes — unpins at court closing/);
+      const [schedId, sched] = [...ctx.recurringPolls.entries()][0];
+      assert.equal(sched.pin, true);
+      assert.equal(sched.unpinAtClosingTime, true);
+
+      await recurringPollsModule.modifyRecurringPoll({
+        sock,
+        recurringPolls: ctx.recurringPolls,
+        activePolls: ctx.activePolls,
+        persistPolls: ctx.persistPolls,
+        targetChatId: groupJid,
+        sender: 'Admin',
+        senderJid: 'admin@s.whatsapp.net',
+        scheduleId: schedId,
+        updates: { unpinAtClosingTime: false }
+      });
+      assert.equal(sched.unpinAtClosingTime, false);
+      assert.equal(sched.pin, true);
+
+      // 5. executePollTool create_poll with unpinAtClosingTime
+      const sockTool = createMockSock();
+      const ctxTool = createContext();
+      await pollCommands.executePollTool(
+        sockTool,
+        'create_poll',
+        { size: 4, when: 'tomorrow 8pm', pin: true, unpinAtClosingTime: true },
+        'Admin',
+        'admin@s.whatsapp.net',
+        groupJid,
+        adminMsg(groupJid),
+        ctxTool
+      );
+      const toolState = [...ctxTool.activePolls.values()][0];
+      assert.equal(toolState.pinned, true);
+      assert.equal(toolState.unpinAtClosingTime, true);
+    });
+
+    it('unpins by default when play completes using court booking duration (or fallback 90m), including multi-time and untimed fallback', async () => {
       const sock = createMockSock();
       const ctx = createContext();
       const { createSanJoseDate } = require('../lib/pollTime');
 
-      // 7:00 PM PT on Dec 10, 2026 -> unpins at 10:00 PM PT Dec 10, 2026
-      const day1Morning = createSanJoseDate(2026, 11, 10, 8, 0, 0).getTime();
-      const day1Play = createSanJoseDate(2026, 11, 10, 19, 0, 0).getTime();
-      const day1TenPm = createSanJoseDate(2026, 11, 10, 22, 0, 0).getTime();
-      // 10:30 PM PT on Dec 10, 2026 -> stays pinned until 10:30 PM PT (after 10 PM PT)
-      const day1LatePlay = createSanJoseDate(2026, 11, 10, 22, 30, 0).getTime();
-      // Multi-day multi-time poll: Dec 10 4:00 PM PT and Dec 11 9:00 AM PT -> unpins Dec 11 10:00 PM PT
-      const day2Play = createSanJoseDate(2026, 11, 11, 9, 0, 0).getTime();
-      const day2TenPm = createSanJoseDate(2026, 11, 11, 22, 0, 0).getTime();
+      const day1Morning = createSanJoseDate(2026, 11, 10, 8, 0, 0).getTime();   // 8:00 AM PT
+      const day1Evening = createSanJoseDate(2026, 11, 10, 19, 0, 0).getTime();  // 7:00 PM PT
+      const day2Morning = createSanJoseDate(2026, 11, 11, 9, 0, 0).getTime();   // Dec 11 9:00 AM PT
+      const day1TenPm = createSanJoseDate(2026, 11, 10, 22, 0, 0).getTime();    // 10:00 PM PT
 
-      ctx.activePolls.set('p_single', {
+      // 7:00 PM + default 90m -> 8:30 PM PT
+      ctx.activePolls.set('p_default90', {
         remoteJid: groupJid,
         status: 'active',
-        name: 'Single 7pm',
-        playAt: new Date(day1Play).toISOString(),
+        name: 'Default 90m',
+        playAt: new Date(day1Evening).toISOString(),
         pinned: true,
-        messageKey: { remoteJid: groupJid, id: 'p_single', fromMe: true }
+        messageKey: { remoteJid: groupJid, id: 'p_default90', fromMe: true }
       });
 
-      ctx.activePolls.set('p_resolved', {
+      // 7:00 PM + explicit court booking 60m -> 8:00 PM PT (overrides bookingDuration: 90)
+      ctx.activePolls.set('p_court60', {
         remoteJid: groupJid,
         status: 'resolved',
-        name: 'Resolved 7pm',
-        playAt: new Date(day1Play).toISOString(),
+        name: 'Booked 60m',
+        playAt: new Date(day1Evening).toISOString(),
+        bookingDuration: 90,
+        advanceBookedCourts: [{ court: 'Court 1', duration: '60 Minutes' }],
         pinned: true,
-        messageKey: { remoteJid: groupJid, id: 'p_resolved', fromMe: true }
+        messageKey: { remoteJid: groupJid, id: 'p_court60', fromMe: true }
       });
 
-      ctx.activePolls.set('p_multi_same_day', {
+      // 7:00 PM + poll bookingDuration 120m -> 9:00 PM PT
+      ctx.activePolls.set('p_poll120', {
+        remoteJid: groupJid,
+        status: 'active',
+        name: 'Booked 120m',
+        playAt: new Date(day1Evening).toISOString(),
+        bookingDuration: 120,
+        pinned: true,
+        messageKey: { remoteJid: groupJid, id: 'p_poll120', fromMe: true }
+      });
+
+      // Multi-time same-day: 8am (90m -> 9:30am) & 7pm (60m -> 8pm) -> unpins at 8:00 PM PT
+      ctx.activePolls.set('p_multi_same', {
         remoteJid: groupJid,
         type: 'multi_time',
         status: 'active',
-        name: 'Multi Same-Day 8am / 7pm',
+        name: 'Multi Same-Day',
         playAt: new Date(day1Morning).toISOString(),
-        latestPlayAt: new Date(day1Play).toISOString(),
+        latestPlayAt: new Date(day1Evening).toISOString(),
+        timeSlots: [
+          { playAt: new Date(day1Morning).toISOString(), playAtMs: day1Morning, status: 'active' },
+          { playAt: new Date(day1Evening).toISOString(), playAtMs: day1Evening, status: 'active', advanceBookedCourts: [{ court: 'Court 2', duration: '60 Minutes' }] }
+        ],
         pinned: true,
-        messageKey: { remoteJid: groupJid, id: 'p_multi_same_day', fromMe: true }
+        messageKey: { remoteJid: groupJid, id: 'p_multi_same', fromMe: true }
       });
 
-      ctx.activePolls.set('p_multi_multiday', {
+      // Multi-time multi-day: Dec 10 7pm & Dec 11 9am (90m -> Dec 11 10:30 AM PT)
+      ctx.activePolls.set('p_multi_day', {
         remoteJid: groupJid,
         type: 'multi_time',
         status: 'active',
-        name: 'Multi Day Dec 10 7pm / Dec 11 9am',
-        playAt: new Date(day1Play).toISOString(),
-        latestPlayAt: new Date(day2Play).toISOString(),
+        name: 'Multi Day',
+        playAt: new Date(day1Evening).toISOString(),
+        latestPlayAt: new Date(day2Morning).toISOString(),
+        timeSlots: [
+          { playAt: new Date(day1Evening).toISOString(), playAtMs: day1Evening, status: 'active' },
+          { playAt: new Date(day2Morning).toISOString(), playAtMs: day2Morning, status: 'active' }
+        ],
         pinned: true,
-        messageKey: { remoteJid: groupJid, id: 'p_multi_multiday', fromMe: true }
+        messageKey: { remoteJid: groupJid, id: 'p_multi_day', fromMe: true }
       });
 
-      ctx.activePolls.set('p_late', {
+      // Untimed manual poll on Dec 10 -> no play start time, falls back to 10:00 PM PT closing time
+      ctx.activePolls.set('p_untimed', {
         remoteJid: groupJid,
         status: 'active',
-        name: 'Late 10:30pm',
-        playAt: new Date(day1LatePlay).toISOString(),
+        isManual: true,
+        name: 'Thursday Night Tennis',
+        when: 'Dec 10',
+        playAt: 'unknown',
+        createdAt: new Date(day1Morning).toISOString(),
         pinned: true,
-        messageKey: { remoteJid: groupJid, id: 'p_late', fromMe: true }
+        messageKey: { remoteJid: groupJid, id: 'p_untimed', fromMe: false }
       });
 
-      // Immediately after 7:00 PM PT play time (e.g. 7:05 PM PT): expires status in cleanup, but does NOT unpin yet
-      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1Play + 5 * 60 * 1000);
-      assert.equal(ctx.activePolls.get('p_single').status, 'expired');
-      assert.equal(ctx.activePolls.get('p_single').pinned, true);
-      const before10Pm = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm - 60 * 1000);
-      assert.deepEqual(before10Pm, []);
-      assert.equal(ctx.activePolls.get('p_single').pinned, true);
-      assert.equal(ctx.activePolls.get('p_resolved').pinned, true);
-      assert.equal(ctx.activePolls.get('p_multi_same_day').pinned, true);
-      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
-      assert.equal(ctx.activePolls.get('p_late').pinned, true);
+      // At 7:30 PM PT (30m into play): cleanup marks playAt expired, but none unpinned yet
+      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1Evening + 30 * 60 * 1000);
+      assert.equal(ctx.activePolls.get('p_default90').status, 'expired');
+      assert.equal(ctx.activePolls.get('p_default90').pinned, true);
+      assert.equal(ctx.activePolls.get('p_court60').pinned, true);
 
-      // Without socket at 10:00 PM PT: keeps pinned: true so it retries once connected
-      const disconnectedRes = await pollCommands.unpinExpiredPolls(null, ctx, day1TenPm + 1000);
-      assert.deepEqual(disconnectedRes, []);
-      assert.equal(ctx.activePolls.get('p_single').pinned, true);
+      // Without socket at 8:01 PM PT: keeps pinned: true to retry once reconnected
+      assert.deepEqual(await pollCommands.unpinExpiredPolls(null, ctx, day1Evening + 61 * 60 * 1000), []);
+      assert.equal(ctx.activePolls.get('p_court60').pinned, true);
 
-      // At 10:01 PM PT on Dec 10: unpins p_single, p_resolved, and p_multi_same_day; keeps p_late (10:30 PM) & p_multi_multiday (Dec 11) pinned
-      const afterDay1TenPm = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm + 60 * 1000);
-      assert.deepEqual(afterDay1TenPm.sort(), ['p_multi_same_day', 'p_resolved', 'p_single']);
-      assert.equal(ctx.activePolls.get('p_single').pinned, false);
-      assert.equal(ctx.activePolls.get('p_resolved').pinned, false);
-      assert.equal(ctx.activePolls.get('p_multi_same_day').pinned, false);
-      assert.equal(ctx.activePolls.get('p_late').pinned, true);
-      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+      // At 8:01 PM PT with socket: unpins p_court60 and p_multi_same; keeps 90m, 120m, multi_day, untimed pinned
+      const at801 = await pollCommands.unpinExpiredPolls(sock, ctx, day1Evening + 61 * 60 * 1000);
+      assert.deepEqual(at801.sort(), ['p_court60', 'p_multi_same']);
+      assert.equal(ctx.activePolls.get('p_default90').pinned, true);
+      assert.equal(ctx.activePolls.get('p_poll120').pinned, true);
+      assert.equal(ctx.activePolls.get('p_multi_day').pinned, true);
+      assert.equal(ctx.activePolls.get('p_untimed').pinned, true);
 
-      const unpinOpsT1 = sock.sent.filter((s) => s.content?.pin && s.content?.type === 2).map((s) => s.content.pin.id);
-      assert.deepEqual(unpinOpsT1.sort(), ['p_multi_same_day', 'p_resolved', 'p_single']);
+      // At 8:31 PM PT: unpins p_default90
+      const at831 = await pollCommands.unpinExpiredPolls(sock, ctx, day1Evening + 91 * 60 * 1000);
+      assert.deepEqual(at831, ['p_default90']);
 
-      // Re-running at 10:02 PM PT doesn't send duplicate unpins
-      const repeatT1 = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm + 2 * 60 * 1000);
-      assert.deepEqual(repeatT1, []);
+      // Re-running at 8:32 PM PT does not resend
+      assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, day1Evening + 92 * 60 * 1000), []);
 
-      // At 10:31 PM PT on Dec 10: unpins p_late; p_multi_multiday remains pinned
-      const afterLate = await pollCommands.unpinExpiredPolls(sock, ctx, day1LatePlay + 60 * 1000);
-      assert.deepEqual(afterLate, ['p_late']);
-      assert.equal(ctx.activePolls.get('p_late').pinned, false);
-      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+      // At 9:01 PM PT: unpins p_poll120; p_multi_day and p_untimed remain pinned
+      const at901 = await pollCommands.unpinExpiredPolls(sock, ctx, day1Evening + 121 * 60 * 1000);
+      assert.deepEqual(at901, ['p_poll120']);
+      assert.equal(ctx.activePolls.get('p_multi_day').pinned, true);
+      assert.equal(ctx.activePolls.get('p_untimed').pinned, true);
 
-      // On Dec 11 at 9:05 AM PT (right after 2nd slot): still pinned until 10 PM PT on Dec 11
-      const afterDay2Slot = await pollCommands.unpinExpiredPolls(sock, ctx, day2Play + 5 * 60 * 1000);
-      assert.deepEqual(afterDay2Slot, []);
-      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, true);
+      // At 10:01 PM PT on Dec 10: unpins p_untimed; p_multi_day (Dec 11) stays pinned
+      const at1001 = await pollCommands.unpinExpiredPolls(sock, ctx, day1TenPm + 60 * 1000);
+      assert.deepEqual(at1001, ['p_untimed']);
+      assert.equal(ctx.activePolls.get('p_multi_day').pinned, true);
 
-      // At 10:00 PM PT on Dec 11: unpins p_multi_multiday
-      const afterDay2TenPm = await pollCommands.unpinExpiredPolls(sock, ctx, day2TenPm + 1000);
-      assert.deepEqual(afterDay2TenPm, ['p_multi_multiday']);
-      assert.equal(ctx.activePolls.get('p_multi_multiday').pinned, false);
+      // On Dec 11 at 10:29 AM PT: p_multi_day (9am + 90m = 10:30 AM) still pinned
+      assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, day2Morning + 89 * 60 * 1000), []);
+      assert.equal(ctx.activePolls.get('p_multi_day').pinned, true);
 
-      // Also works synchronously via cleanupExpiredPolls when context.botSock is set
+      // On Dec 11 at 10:31 AM PT: p_multi_day unpinned
+      const atDay2End = await pollCommands.unpinExpiredPolls(sock, ctx, day2Morning + 91 * 60 * 1000);
+      assert.deepEqual(atDay2End, ['p_multi_day']);
+      assert.equal(ctx.activePolls.get('p_multi_day').pinned, false);
+
+      // Also works via cleanupExpiredPolls when context.botSock is set
       ctx.activePolls.set('p_cleanup', {
         remoteJid: groupJid,
         status: 'active',
         name: 'Cleanup Unpin',
-        playAt: new Date(day1Play).toISOString(),
+        playAt: new Date(day1Evening).toISOString(),
         pinned: true,
         messageKey: { remoteJid: groupJid, id: 'p_cleanup', fromMe: true }
       });
-      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1TenPm + 1000);
+      pollCommands.cleanupExpiredPolls({ ...ctx, botSock: sock }, day1Evening + 91 * 60 * 1000);
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(ctx.activePolls.get('p_cleanup').status, 'expired');
       assert.equal(ctx.activePolls.get('p_cleanup').pinned, false);
       assert.ok(sock.sent.some((s) => s.content?.pin?.id === 'p_cleanup' && s.content?.type === 2));
     });
 
-    it('uses configured court closing time for unpinning (defaulting to 10 PM PT when omitted)', async () => {
+    it('uses playDuration directly when courtBookingEnabled is false, and quantized booking duration when enabled', async () => {
+      const sock = createMockSock();
+      const ctx = createContext();
+      const { createSanJoseDate } = require('../lib/pollTime');
+      const fs = require('fs');
+      const path = require('path');
+      const groupsFile = path.join(__dirname, '..', 'config', 'groups.json');
+      const origRaw = fs.existsSync(groupsFile) ? fs.readFileSync(groupsFile, 'utf8') : null;
+
+      try {
+        const noBookGroup = '120363999000000001@g.us';
+        const bookGroup = '120363999000000002@g.us';
+        groupsConfig.saveRawConfig({
+          groups: {
+            [noBookGroup]: {
+              name: 'No Court Booking Group',
+              courtBookingEnabled: false,
+              playDuration: 45
+            },
+            [bookGroup]: {
+              name: 'Booked Group',
+              courtBookingEnabled: true,
+              playDuration: 45 // quantized to 30m default booking duration
+            }
+          }
+        });
+
+        const playMs = createSanJoseDate(2026, 11, 10, 18, 0, 0).getTime(); // 6:00 PM PT
+
+        // Even if pollState has bookingDuration: 90 stored from creation, courtBookingEnabled: false uses exact playDuration (45m -> 6:45 PM)
+        ctx.activePolls.set('p_nobook', {
+          remoteJid: noBookGroup,
+          status: 'active',
+          name: 'Play Duration 45m',
+          playAt: new Date(playMs).toISOString(),
+          bookingDuration: 90,
+          pinned: true,
+          messageKey: { remoteJid: noBookGroup, id: 'p_nobook', fromMe: true }
+        });
+
+        // courtBookingEnabled: true uses quantized booking duration from playDuration (45m -> 30m -> 6:30 PM)
+        ctx.activePolls.set('p_book_quant', {
+          remoteJid: bookGroup,
+          status: 'active',
+          name: 'Quantized 30m',
+          playAt: new Date(playMs).toISOString(),
+          pinned: true,
+          messageKey: { remoteJid: bookGroup, id: 'p_book_quant', fromMe: true }
+        });
+
+        // At 6:31 PM PT: p_book_quant unpinned, p_nobook still pinned (plays 45m)
+        const at31 = await pollCommands.unpinExpiredPolls(sock, ctx, playMs + 31 * 60 * 1000);
+        assert.deepEqual(at31, ['p_book_quant']);
+        assert.equal(ctx.activePolls.get('p_nobook').pinned, true);
+
+        // At 6:44 PM PT: p_nobook still pinned
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, playMs + 44 * 60 * 1000), []);
+
+        // At 6:46 PM PT: p_nobook unpinned
+        const at46 = await pollCommands.unpinExpiredPolls(sock, ctx, playMs + 46 * 60 * 1000);
+        assert.deepEqual(at46, ['p_nobook']);
+        assert.equal(ctx.activePolls.get('p_nobook').pinned, false);
+      } finally {
+        if (origRaw !== null) {
+          fs.writeFileSync(groupsFile, origRaw, 'utf8');
+        } else if (fs.existsSync(groupsFile)) {
+          fs.unlinkSync(groupsFile);
+        }
+        groupsConfig.reloadConfig();
+      }
+    });
+
+    it('unpins at configured court closing time when unpinAtClosingTime is true (defaulting to 10 PM PT)', async () => {
       const sock = createMockSock();
       const ctx = createContext();
       const { createSanJoseDate } = require('../lib/pollTime');
@@ -637,7 +874,43 @@ describe('Poll Pinning Support', () => {
       const origGetClosing = courtsConfig.getCourtClosingTime;
 
       try {
-        // Configure 9:00 PM PT court system closing time
+        const playMs = createSanJoseDate(2026, 11, 10, 18, 0, 0).getTime(); // 6:00 PM PT
+        const latePlayMs = createSanJoseDate(2026, 11, 10, 22, 30, 0).getTime(); // 10:30 PM PT
+        const ninePmMs = createSanJoseDate(2026, 11, 10, 21, 0, 0).getTime(); // 9:00 PM PT
+        const tenPmMs = createSanJoseDate(2026, 11, 10, 22, 0, 0).getTime(); // 10:00 PM PT
+
+        ctx.activePolls.set('p_close_default', {
+          remoteJid: groupJid,
+          status: 'active',
+          name: 'Closing Default 6pm',
+          playAt: new Date(playMs).toISOString(),
+          unpinAtClosingTime: true,
+          pinned: true,
+          messageKey: { remoteJid: groupJid, id: 'p_close_default', fromMe: true }
+        });
+
+        ctx.activePolls.set('p_close_late', {
+          remoteJid: groupJid,
+          status: 'active',
+          name: 'Late 10:30pm Closing Opt',
+          playAt: new Date(latePlayMs).toISOString(),
+          unpinAtClosingTime: true,
+          pinned: true,
+          messageKey: { remoteJid: groupJid, id: 'p_close_late', fromMe: true }
+        });
+
+        // At 7:35 PM PT (after 90m play completion, before 10 PM PT): stays pinned because unpinAtClosingTime is true
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, playMs + 95 * 60 * 1000), []);
+        assert.equal(ctx.activePolls.get('p_close_default').pinned, true);
+
+        // At 10:01 PM PT: unpins p_close_default, keeps p_close_late (10:30 PM playAt >= closing) pinned
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, tenPmMs + 60 * 1000), ['p_close_default']);
+        assert.equal(ctx.activePolls.get('p_close_late').pinned, true);
+
+        // At 10:31 PM PT: unpins p_close_late
+        assert.deepEqual(await pollCommands.unpinExpiredPolls(sock, ctx, latePlayMs + 60 * 1000), ['p_close_late']);
+
+        // Configure 9:00 PM PT court closing time
         courtsConfig.getCourtClosingTime = () => ({
           hour: 21,
           minute: 0,
@@ -647,14 +920,12 @@ describe('Poll Pinning Support', () => {
           isDefault: false
         });
 
-        const playMs = createSanJoseDate(2026, 11, 10, 18, 0, 0).getTime(); // 6:00 PM PT
-        const ninePmMs = createSanJoseDate(2026, 11, 10, 21, 0, 0).getTime(); // 9:00 PM PT
-
         ctx.activePolls.set('p_early_close', {
           remoteJid: groupJid,
           status: 'active',
           name: 'Early Closing Court 6pm',
           playAt: new Date(playMs).toISOString(),
+          unpinAtClosingTime: true,
           pinned: true,
           messageKey: { remoteJid: groupJid, id: 'p_early_close', fromMe: true }
         });
