@@ -1,7 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { GROUPS_FILE } = require('../lib/paths');
+const { GROUPS_FILE, COURTS_FILE } = require('../lib/paths');
 const {
   normalizeBookingPlayerLists,
   parseBookingSchedule,
@@ -16,6 +16,10 @@ const {
   getClubClosedTitles,
   isClubClosedTitle,
   getGroupConfig,
+  getCourtConfigName,
+  isCourtBookingEnabled,
+  getWeatherLocation,
+  getWeatherLocationLabel,
   updateGroupConfig,
   formatGroupConfig,
   formatAllGroupsConfig,
@@ -602,6 +606,99 @@ describe('groupsConfig', () => {
         if (origExists) fs.writeFileSync(GROUPS_FILE, origContent, 'utf-8');
         else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
         require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('courtConfig metadata when courtBookingEnabled is false', () => {
+    it('preserves courtConfig for weather, closingTime, addGroup, updateGroupConfig, and formatGroupConfig', () => {
+      const courtsConfig = require('../lib/courtsConfig');
+      const { getPollUnpinAtMs } = require('../lib/commands/poll/lifecycle');
+      const { createSanJoseDate } = require('../lib/pollTime');
+
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+      const origCourtsExists = fs.existsSync(COURTS_FILE);
+      const origCourtsContent = origCourtsExists ? fs.readFileSync(COURTS_FILE, 'utf-8') : null;
+
+      try {
+        fs.writeFileSync(COURTS_FILE, JSON.stringify({
+          scvcc: {
+            host: 'https://www.scvcc.com',
+            description: 'SCVCC Tennis Courts',
+            location: '37.2812, -121.7629',
+            closingTime: '10:00pm',
+            configs: [{ name: 'SCVCC' }]
+          },
+          bayclub: {
+            host: 'https://www.example.com',
+            description: 'BayClub Tennis',
+            location: '37.3861, -121.9682',
+            closingTime: '9:30pm',
+            configs: [{ name: 'BayClub' }]
+          }
+        }, null, 2));
+        courtsConfig.reloadConfig();
+
+        const groupJid = '120363000000088888@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true, courtConfig: 'SCVCC' },
+          groups: {}
+        });
+
+        // addGroup with string 'false' preserves courtConfig
+        const added = addGroup(groupJid, {
+          name: 'BayClub Social',
+          courtBookingEnabled: 'false',
+          courtConfig: 'BayClub'
+        });
+        assert.equal(added.courtBookingEnabled, false);
+        assert.equal(added.courtConfig, 'BayClub');
+
+        // Booking/lookup remains disabled, while courtConfig metadata resolves directly
+        assert.equal(isCourtBookingEnabled(groupJid), false);
+        assert.equal(getCourtConfigName(groupJid), 'BayClub');
+        const resolvedCfg = getGroupConfig(groupJid);
+        assert.equal(resolvedCfg.courtBookingEnabled, false);
+        assert.equal(resolvedCfg.courtConfig, 'BayClub');
+        assert.equal(getWeatherLocation(groupJid), 'BayClub Tennis (37.3861, -121.9682)');
+        assert.equal(getWeatherLocationLabel(groupJid), 'BayClub Tennis');
+
+        // formatGroupConfig still shows Court Config and Weather Location
+        const formatted = formatGroupConfig(groupJid);
+        assert.match(formatted, /\*Court Booking Enabled:\* No/);
+        assert.match(formatted, /\*Court Config:\* BayClub/);
+        assert.match(formatted, /\*Weather Location:\* BayClub Tennis \(37\.3861, -121\.9682\)/);
+
+        // resolvePollClosingTime / getPollUnpinAtMs respects BayClub's 9:30pm closing time
+        const playMs = createSanJoseDate(2026, 11, 10, 20, 0, 0).getTime(); // 8:00 PM PT
+        const expectedClosingMs = createSanJoseDate(2026, 11, 10, 21, 30, 0).getTime(); // 9:30 PM PT
+        const unpinMs = getPollUnpinAtMs({
+          remoteJid: groupJid,
+          playAt: new Date(playMs).toISOString(),
+          unpinAtClosingTime: true
+        });
+        assert.equal(unpinMs, expectedClosingMs);
+
+        // updateGroupConfig normalizes string 'false'/'true' and clears courtConfig with 'none'
+        updateGroupConfig(groupJid, { courtBookingEnabled: 'true' });
+        assert.equal(isCourtBookingEnabled(groupJid), true);
+        assert.equal(getCourtConfigName(groupJid), 'BayClub');
+
+        updateGroupConfig(groupJid, { courtBookingEnabled: 'false' });
+        assert.equal(isCourtBookingEnabled(groupJid), false);
+        assert.equal(getCourtConfigName(groupJid), 'BayClub');
+
+        updateGroupConfig(groupJid, { courtConfig: 'none' });
+        assert.equal(loadRawConfig().groups[groupJid].courtConfig, undefined);
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+
+        if (origCourtsExists) fs.writeFileSync(COURTS_FILE, origCourtsContent, 'utf-8');
+        else if (fs.existsSync(COURTS_FILE)) fs.unlinkSync(COURTS_FILE);
+        courtsConfig.reloadConfig();
       }
     });
   });

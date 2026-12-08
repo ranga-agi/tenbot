@@ -1002,12 +1002,16 @@ describe('weather hourly infographic & poll integration', () => {
   });
 
   it('handles !weatheralerts command status/toggle and proactive checkAndSendPollWeatherAlerts', async () => {
+    const fs = require('fs');
+    const courtsConfig = require('../lib/courtsConfig');
     const origGetGroupConfig = groupsConfig.getGroupConfig;
     const origUpdateGroupConfig = groupsConfig.updateGroupConfig;
     const origIsInQuietHours = groupsConfig.isInQuietHours;
+    const origCourtsExists = fs.existsSync(courtsConfig.COURTS_FILE);
+    const origCourtsContent = origCourtsExists ? fs.readFileSync(courtsConfig.COURTS_FILE, 'utf-8') : null;
 
     const groupStore = {
-      'group1@g.us': { jid: 'group1@g.us', name: 'Test Tennis', location: 'Sunnyvale, CA', weatherAlerts: true }
+      'group1@g.us': { jid: 'group1@g.us', name: 'Test Tennis', courtConfig: 'SunnyvaleClub', weatherAlerts: true }
     };
 
     groupsConfig.getGroupConfig = (jid) => groupStore[jid] || null;
@@ -1018,6 +1022,13 @@ describe('weather hourly infographic & poll integration', () => {
     groupsConfig.isInQuietHours = () => false;
 
     try {
+      courtsConfig.saveRawConfig({
+        sunnyvale: {
+          host: 'https://example.com',
+          location: 'Sunnyvale, CA',
+          configs: [{ name: 'SunnyvaleClub' }]
+        }
+      });
       assert.equal(groupsConfig.getWeatherLocation('group1@g.us'), 'Sunnyvale, CA');
       assert.equal(groupsConfig.isWeatherAlertsEnabled('group1@g.us'), true);
 
@@ -1156,6 +1167,9 @@ describe('weather hourly infographic & poll integration', () => {
       groupsConfig.getGroupConfig = origGetGroupConfig;
       groupsConfig.updateGroupConfig = origUpdateGroupConfig;
       groupsConfig.isInQuietHours = origIsInQuietHours;
+      if (origCourtsExists) fs.writeFileSync(courtsConfig.COURTS_FILE, origCourtsContent, 'utf-8');
+      else if (fs.existsSync(courtsConfig.COURTS_FILE)) fs.unlinkSync(courtsConfig.COURTS_FILE);
+      courtsConfig.reloadConfig();
     }
   });
 
@@ -1325,18 +1339,18 @@ describe('weather hourly infographic & poll integration', () => {
       assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'SCVCC (37.2654, -122.023)');
       assert.match(groupsConfig.formatGroupConfig(testGroupJid), /\*Weather Location:\* SCVCC \(37\.2654, -122\.023\)/);
 
-      groupsConfig.updateGroupConfig(testGroupJid, { location: '37.3382, -121.8863' });
-      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), '37.3382, -121.8863');
+      groupsConfig.updateGroupConfig(testGroupJid, { courtConfig: 'BayClub' });
+      assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'BayClub (37.3861, -121.9682)');
 
-      groupsConfig.updateGroupConfig(testGroupJid, { location: 'default' });
+      groupsConfig.updateGroupConfig(testGroupJid, { courtConfig: 'SCVCC' });
       assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'SCVCC (37.2654, -122.023)');
 
       const { handleGroupCommand } = require('../lib/commands/groupCommands');
       const superAdmins = [...groupsConfig.getSuperAdminLids()];
       if (superAdmins[0]) {
-        const setRes = await handleGroupCommand({}, '!setgroupconfig LatLonTestGroup location=37.3192, -122.0322', 'dm@s.whatsapp.net', superAdmins[0]);
-        assert.match(setRes, /\*Weather Location:\* 37\.3192, -122\.0322/);
-        assert.equal(groupsConfig.getWeatherLocation(testGroupJid), '37.3192, -122.0322');
+        const setRes = await handleGroupCommand({}, '!setgroupconfig LatLonTestGroup courtConfig=AccountA', 'dm@s.whatsapp.net', superAdmins[0]);
+        assert.match(setRes, /\*Weather Location:\* AccountA \(37\.3728, -122\.0835\)/);
+        assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'AccountA (37.3728, -122.0835)');
       }
 
       // 5. Court description labels coordinate & city locations in infographic and alerts
@@ -1354,7 +1368,7 @@ describe('weather hourly infographic & poll integration', () => {
       assert.equal(courtsConfig.findCourtDescriptionByName('SCVCC'), 'Silver Creek Valley Country Club');
       assert.equal(courtsConfig.findWeatherLocationByCourtName('SCVCC'), 'Silver Creek Valley Country Club (37.28121, -121.76293)');
 
-      groupsConfig.updateGroupConfig(testGroupJid, { location: 'default' });
+      groupsConfig.updateGroupConfig(testGroupJid, { courtConfig: 'SCVCC' });
       assert.equal(groupsConfig.getWeatherLocation(testGroupJid), 'Silver Creek Valley Country Club (37.28121, -121.76293)');
       assert.equal(groupsConfig.getWeatherLocationLabel(testGroupJid), 'Silver Creek Valley Country Club');
 
