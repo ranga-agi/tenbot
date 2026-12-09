@@ -13,15 +13,36 @@ const ratings = require('../lib/ratings');
 const { DATA_DIR } = require('../lib/paths');
 
 const TEST_ACTIVITY_FILE = path.join(DATA_DIR, 'player-activity.json');
+const TEST_ACTIVITY_DIR = playerActivity.ACTIVITY_DIR;
+const TEST_GROUPS_FILE = path.resolve(__dirname, '../config/groups.json');
 
 describe('playerActivity', () => {
   let originalFileBackup = null;
+  let originalGroupsBackup = null;
+  let hadActivityDir = false;
+  let activityDirBackup = new Map();
 
   beforeEach(() => {
     if (fs.existsSync(TEST_ACTIVITY_FILE)) {
       originalFileBackup = fs.readFileSync(TEST_ACTIVITY_FILE, 'utf-8');
     } else {
       originalFileBackup = null;
+    }
+    if (fs.existsSync(TEST_GROUPS_FILE)) {
+      originalGroupsBackup = fs.readFileSync(TEST_GROUPS_FILE, 'utf-8');
+    } else {
+      originalGroupsBackup = null;
+    }
+    activityDirBackup = new Map();
+    if (fs.existsSync(TEST_ACTIVITY_DIR)) {
+      hadActivityDir = true;
+      for (const file of fs.readdirSync(TEST_ACTIVITY_DIR)) {
+        if (file.endsWith('.json')) {
+          activityDirBackup.set(file, fs.readFileSync(path.join(TEST_ACTIVITY_DIR, file), 'utf-8'));
+        }
+      }
+    } else {
+      hadActivityDir = false;
     }
     playerActivity.reset();
   });
@@ -32,6 +53,24 @@ describe('playerActivity', () => {
     } else if (fs.existsSync(TEST_ACTIVITY_FILE)) {
       try { fs.unlinkSync(TEST_ACTIVITY_FILE); } catch (e) {}
     }
+    if (originalGroupsBackup !== null) {
+      fs.writeFileSync(TEST_GROUPS_FILE, originalGroupsBackup);
+      groupsConfig.reloadConfig();
+    }
+    if (hadActivityDir) {
+      if (!fs.existsSync(TEST_ACTIVITY_DIR)) fs.mkdirSync(TEST_ACTIVITY_DIR, { recursive: true });
+      for (const file of fs.readdirSync(TEST_ACTIVITY_DIR)) {
+        if (!activityDirBackup.has(file)) {
+          try { fs.unlinkSync(path.join(TEST_ACTIVITY_DIR, file)); } catch (e) {}
+        }
+      }
+      for (const [file, content] of activityDirBackup.entries()) {
+        fs.writeFileSync(path.join(TEST_ACTIVITY_DIR, file), content);
+      }
+    } else if (fs.existsSync(TEST_ACTIVITY_DIR)) {
+      fs.rmSync(TEST_ACTIVITY_DIR, { recursive: true, force: true });
+    }
+    playerActivity.reset();
   });
 
   describe('recordActivity (played, voted, messaged)', () => {
@@ -216,31 +255,33 @@ describe('playerActivity', () => {
 
   describe('disk persistence', () => {
     it('should persist activity to disk and reload accurately', () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
-      playerActivity.recordVoted('Bob', '2026-11-05T09:00:00.000Z');
-      playerActivity.save();
+      const gJid = '120363999000111222@g.us';
+      const gFile = playerActivity.getGroupFilePath(gJid);
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', gJid);
+      playerActivity.recordVoted('Bob', '2026-11-05T09:00:00.000Z', gJid);
+      playerActivity.save(gJid);
 
-      assert.ok(fs.existsSync(TEST_ACTIVITY_FILE));
-      const content = JSON.parse(fs.readFileSync(TEST_ACTIVITY_FILE, 'utf-8'));
+      assert.ok(fs.existsSync(gFile));
+      const content = JSON.parse(fs.readFileSync(gFile, 'utf-8'));
       assert.ok(content.alice || Object.values(content).some(v => v.name === 'Alice'));
 
-      playerActivity.reset();
-      assert.equal(Object.keys(playerActivity.load()).length, 0);
+      playerActivity.reset(gJid);
+      assert.equal(Object.keys(playerActivity.load(gJid)).length, 0);
 
       // Force reload from disk
-      const reloaded = JSON.parse(fs.readFileSync(TEST_ACTIVITY_FILE, 'utf-8'));
-      playerActivity.save(reloaded);
+      const reloaded = playerActivity.reload(gJid);
+      assert.ok(Object.keys(reloaded).length >= 2);
 
-      assert.equal(playerActivity.getPlayerActivity('Alice').played, '2026-11-06T19:00:00.000Z');
-      assert.equal(playerActivity.getPlayerActivity('Bob').voted, '2026-11-05T09:00:00.000Z');
+      assert.equal(playerActivity.getPlayerActivity('Alice', gJid).played, '2026-11-06T19:00:00.000Z');
+      assert.equal(playerActivity.getPlayerActivity('Bob', gJid).voted, '2026-11-05T09:00:00.000Z');
     });
   });
 
   describe('playerCommands handlers', () => {
     it('should handle !activity for a single player', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
-      playerActivity.recordVoted('Alice', '2026-11-05T09:00:00.000Z');
-      playerActivity.recordMessaged('Alice', '2026-11-07T00:30:00.000Z');
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
+      playerActivity.recordVoted('Alice', '2026-11-05T09:00:00.000Z', 'chat1');
+      playerActivity.recordMessaged('Alice', '2026-11-07T00:30:00.000Z', 'chat1');
 
       const reply = await playerCommands.handlePlayerActivity(null, 'chat1', 'Me', 'Alice');
       assert.ok(reply.includes('Activity for Alice:'));
@@ -263,8 +304,8 @@ describe('playerActivity', () => {
 
     it('should label future match as Next Match instead of Last Played and not count it as Latest Activity', async () => {
       const futureMatch = new Date(Date.now() + 86400000).toISOString();
-      playerActivity.recordPlayed('FuturePlayer', futureMatch);
-      playerActivity.recordMessaged('FuturePlayer', new Date(Date.now() - 3600000).toISOString());
+      playerActivity.recordPlayed('FuturePlayer', futureMatch, 'chat1');
+      playerActivity.recordMessaged('FuturePlayer', new Date(Date.now() - 3600000).toISOString(), 'chat1');
 
       const reply = await playerCommands.handlePlayerActivity(null, 'chat1', 'Me', 'FuturePlayer');
       assert.ok(reply.includes('Next Match:'));
@@ -273,8 +314,8 @@ describe('playerActivity', () => {
     });
 
     it('should handle !activity for all players', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
-      playerActivity.recordVoted('Bob', '2026-11-05T09:00:00.000Z');
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
+      playerActivity.recordVoted('Bob', '2026-11-05T09:00:00.000Z', 'chat1');
 
       const reply = await playerCommands.handlePlayerActivity(null, 'chat1', 'Me', null);
       assert.ok(reply.includes('Player Activity Log'));
@@ -283,15 +324,15 @@ describe('playerActivity', () => {
     });
 
     it('should handle !latestactivity for a player', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
       const reply = await playerCommands.handleLatestActivity(null, 'chat1', 'Me', 'Alice');
       assert.ok(reply.includes('Latest Activity for Alice'));
       assert.ok(reply.includes('Played'));
     });
 
     it('should handle !inactiveplayers with configured or custom period', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z'); // latest reference
-      playerActivity.recordPlayed('OldPlayer', '2026-09-01T19:00:00.000Z'); // 66 days ago
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1'); // latest reference
+      playerActivity.recordPlayed('OldPlayer', '2026-09-01T19:00:00.000Z', 'chat1'); // 66 days ago
 
       const reply = await playerCommands.handleInactivePlayers(null, 'chat1', 'Me', '30d');
       assert.ok(reply.includes('Inactive Players'));
@@ -300,8 +341,8 @@ describe('playerActivity', () => {
     });
 
     it('should route !activity, !latestactivity, and !inactive commands via handlePlayerCommand', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
-      playerActivity.recordPlayed('OldPlayer', '2026-08-01T19:00:00.000Z');
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
+      playerActivity.recordPlayed('OldPlayer', '2026-08-01T19:00:00.000Z', 'chat1');
 
       const actReply = await playerCommands.handlePlayerCommand(null, '!activity Alice', 'chat1', 'Me');
       assert.ok(actReply && actReply.includes('Activity for Alice'));
@@ -314,7 +355,7 @@ describe('playerActivity', () => {
     });
 
     it('should execute player activity tools in executePlayerTool', async () => {
-      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z');
+      playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
 
       const actRes = await playerCommands.executePlayerTool(null, 'get_player_activity', { player: 'Alice' }, 'Me', 'jid', 'chat1');
       assert.ok(actRes.includes('Activity for Alice'));
@@ -367,12 +408,12 @@ describe('playerActivity', () => {
         context
       );
 
-      const act = playerActivity.getPlayerActivity('PlayerAlpha');
+      const act = playerActivity.getPlayerActivity('PlayerAlpha', 'test_chat@g.us');
       assert.ok(act);
       assert.ok(act.played);
       assert.equal(act.latestType, 'played');
 
-      const actBeta = playerActivity.getPlayerActivity('PlayerBeta');
+      const actBeta = playerActivity.getPlayerActivity('PlayerBeta', 'test_chat@g.us');
       assert.ok(actBeta.played);
     });
 
@@ -399,7 +440,7 @@ describe('playerActivity', () => {
       const sock = { user: { id: 'bot@s.whatsapp.net', lid: 'bot@lid' } };
       await pollCommands.processPollVoteEvent(sock, pollKey, [updateEntry], context);
 
-      const act = playerActivity.getPlayerActivity('voter123@s.whatsapp.net');
+      const act = playerActivity.getPlayerActivity('voter123@s.whatsapp.net', 'test_vote_chat@g.us');
       assert.ok(act);
       assert.equal(act.voted, new Date(1794000000000).toISOString());
       assert.equal(act.latestType, 'voted');
@@ -538,6 +579,9 @@ describe('playerActivity', () => {
       const lastAct = baseNow - 86 * msDay;
       const lid = '99993333@lid';
       const pn = '15551237777@s.whatsapp.net';
+      if (groupsConfig.getNotifications(testChat).length === 0) {
+        groupsConfig.addGroup(testChat, { name: 'Bot-testing', notifications: ['15550001111@s.whatsapp.net'] });
+      }
       namesStore.setName(lid, 'Fully Inactive Player', [], pn, 'Fully Inactive Player');
       namesStore.setGroupMembers(testChat, [{ lid, id: pn, name: 'Fully Inactive Player' }]);
       playerActivity.recordMessaged(lid, lastAct, testChat);
@@ -550,7 +594,7 @@ describe('playerActivity', () => {
       const res = await playerActivity.checkInactivityMilestones(mockSock, testChat, {}, baseNow);
       assert.ok(res.inactive.includes('Fully Inactive Player'));
 
-      const act = playerActivity.getPlayerActivity(lid);
+      const act = playerActivity.getPlayerActivity(lid, testChat);
       assert.equal(act.status, 'inactive');
       assert.ok(act.inactiveAt);
 
@@ -658,6 +702,97 @@ describe('playerActivity', () => {
 
       const allRatings = ratings.getAllRatings();
       assert.ok(!allRatings.some((r) => r.name?.toLowerCase() === 'tenbot' || r.id === botLid));
+    });
+  });
+
+  describe('per-group isolation and migration', () => {
+    const msDay = 24 * 60 * 60 * 1000;
+    const groupA = '120363700000000001@g.us';
+    const groupB = '120363700000000002@g.us';
+
+    it('isolates timestamps, weekly counts, status, and inactivity milestones per group', async () => {
+      const baseNow = new Date('2026-11-15T12:00:00.000Z').getTime();
+      const samLid = '88880001@lid';
+      const samPn = '15557000001@s.whatsapp.net';
+
+      groupsConfig.addGroup(groupA, { name: 'Group A', inactivityPeriod: 4 });
+      groupsConfig.addGroup(groupB, { name: 'Group B', inactivityPeriod: 12, notifications: ['15557009999@s.whatsapp.net'] });
+      namesStore.setName(samLid, 'Sam Shared', [], samPn, 'Sam Shared');
+      namesStore.setGroupMembers(groupA, [{ lid: samLid, id: samPn, name: 'Sam Shared' }]);
+      namesStore.setGroupMembers(groupB, [{ lid: samLid, id: samPn, name: 'Sam Shared' }]);
+
+      // Sam is active today in Group A, but last active 90 days ago in Group B
+      playerActivity.recordPlayed(samLid, baseNow, groupA);
+      playerActivity.recordMessaged(samLid, baseNow - 90 * msDay, groupB);
+
+      // Direct messages must not pollute group or default activity
+      assert.equal(playerActivity.recordMessaged(samLid, baseNow + 1000, samPn), null);
+
+      const actA = playerActivity.getPlayerActivity(samLid, groupA);
+      const actB = playerActivity.getPlayerActivity(samLid, groupB);
+      assert.equal(actA.played, new Date(baseNow).toISOString());
+      assert.equal(actA.messaged, null);
+      assert.equal(actB.played, null);
+      assert.equal(actB.messaged, new Date(baseNow - 90 * msDay).toISOString());
+
+      const messagesSent = [];
+      const mockSock = {
+        sendMessage: async (dest, msg) => { messagesSent.push({ dest, msg }); }
+      };
+
+      // Milestone check in Group B marks Sam inactive in Group B only
+      const resB = await playerActivity.checkInactivityMilestones(mockSock, groupB, {}, baseNow);
+      assert.ok(resB.inactive.includes('Sam Shared'));
+      assert.equal(playerActivity.getPlayerActivity(samLid, groupB).status, 'inactive');
+      assert.equal(playerActivity.getPlayerActivity(samLid, groupB).warnings.inactiveSent, true);
+
+      // Group A status and warnings remain completely unaffected
+      assert.equal(playerActivity.getPlayerActivity(samLid, groupA).status, 'active');
+      assert.equal(playerActivity.getPlayerActivity(samLid, groupA).warnings.inactiveSent, false);
+      assert.equal(playerActivity.getPlayerActivity(samLid, groupA).inactiveAt, null);
+
+      // Saving writes separate files per group and prunes weekly history using each group's inactivityPeriod
+      const oldWeekTs = baseNow - 8 * 7 * msDay; // 8 weeks old: pruned in Group A (4w), kept in Group B (12w)
+      playerActivity.recordMessaged(samLid, oldWeekTs, groupA);
+      playerActivity.recordMessaged(samLid, oldWeekTs, groupB);
+      const oldWeekKey = playerActivity.getWeekKey(oldWeekTs);
+      playerActivity.save(groupA);
+      playerActivity.save(groupB);
+
+      assert.equal(playerActivity.getWeeklyActivity(samLid, groupA)[oldWeekKey], undefined);
+      assert.ok(playerActivity.getWeeklyActivity(samLid, groupB)[oldWeekKey]);
+      assert.ok(fs.existsSync(playerActivity.getGroupFilePath(groupA)));
+      assert.ok(fs.existsSync(playerActivity.getGroupFilePath(groupB)));
+    });
+
+    it('migrates legacy flat player-activity.json into per-group files based on group membership', () => {
+      if (fs.existsSync(TEST_ACTIVITY_DIR)) {
+        fs.rmSync(TEST_ACTIVITY_DIR, { recursive: true, force: true });
+      }
+      const lid1 = '77770001@lid';
+      const lid2 = '77770002@lid';
+      namesStore.setName(lid1, 'Member One', [], '15557770001@s.whatsapp.net');
+      namesStore.setName(lid2, 'Member Two', [], '15557770002@s.whatsapp.net');
+      namesStore.setGroupMembers(groupA, [{ lid: lid1, id: '15557770001@s.whatsapp.net', name: 'Member One' }]);
+      namesStore.setGroupMembers(groupB, [
+        { lid: lid1, id: '15557770001@s.whatsapp.net', name: 'Member One' },
+        { lid: lid2, id: '15557770002@s.whatsapp.net', name: 'Member Two' }
+      ]);
+
+      fs.writeFileSync(TEST_ACTIVITY_FILE, JSON.stringify({
+        [lid1]: { name: 'Member One', played: '2026-11-01T10:00:00.000Z', voted: null, messaged: null, weekly: {}, status: 'active' },
+        [lid2]: { name: 'Member Two', played: null, voted: '2026-11-02T10:00:00.000Z', messaged: null, weekly: {}, status: 'active' }
+      }, null, 2));
+
+      const mig = playerActivity.migrateLegacyActivityFile();
+      assert.equal(mig.migrated, true);
+      assert.ok(fs.existsSync(playerActivity.getGroupFilePath(groupA)));
+      assert.ok(fs.existsSync(playerActivity.getGroupFilePath(groupB)));
+
+      assert.ok(playerActivity.getPlayerActivity(lid1, groupA).played);
+      assert.equal(playerActivity.getPlayerActivity(lid2, groupA).voted, null);
+      assert.ok(playerActivity.getPlayerActivity(lid1, groupB).played);
+      assert.ok(playerActivity.getPlayerActivity(lid2, groupB).voted);
     });
   });
 });

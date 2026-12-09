@@ -41,6 +41,7 @@
       "notifications": [
         "xxxxxxxx@lid"
       ],
+      "inactivityPeriod": 12,
       "bookingCourtPreference": [
         2,
         3,

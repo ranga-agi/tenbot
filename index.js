@@ -957,7 +957,7 @@ async function handleEditedMessage(sock, msg, editDetails, groupName, msgStore =
     editDetails.timestamp || Date.now(),
     Boolean(targetKey.fromMe)
   );
-  if (!targetKey.fromMe && senderJid) {
+  if (!targetKey.fromMe && senderJid && targetJid && targetJid.endsWith('@g.us')) {
     playerActivity.recordMessaged(senderJid, editDetails.timestamp || Date.now(), targetJid);
   }
 
@@ -1029,6 +1029,7 @@ async function handleMessage(sock, msg, groupName) {
 
 // Background sweeps (only active when running directly as main application)
 if (require.main === module) {
+  playerActivity.migrateLegacyActivityFile();
   stats.migrateDefMatchesToVs();
   pollCommands.cleanupExpiredPolls(getPollContext());
   setInterval(() => {
@@ -1417,8 +1418,8 @@ async function startBot() {
         recordName(remoteJid, msg.pushName, remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : null);
       }
 
-      if (!msg.key?.fromMe) {
-        const senderId = msg.key?.participant || (!remoteJid?.endsWith('@g.us') ? remoteJid : null);
+      if (!msg.key?.fromMe && remoteJid && remoteJid.endsWith('@g.us')) {
+        const senderId = msg.key?.participant || null;
         if (senderId) {
           const msgTimestampMs = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
           playerActivity.recordMessaged(senderId, msgTimestampMs, remoteJid);

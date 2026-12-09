@@ -28,10 +28,13 @@ describe('Multi-group names isolation and persisted group metadata', () => {
   let snapshotGroupsConfig = null;
   const snapshotGroupNamesFiles = new Map();
   let hadNamesGroupsDir = false;
+  const snapshotActivityFiles = new Map();
+  let hadActivityDir = false;
   const namesFile = path.resolve(__dirname, '../data/names.json');
   const namesGroupsDir = namesStore.NAMES_GROUPS_DIR;
   const ratingsFile = path.resolve(__dirname, '../data/ratings.json');
   const activityFile = path.resolve(__dirname, '../data/player-activity.json');
+  const activityDir = playerActivity.ACTIVITY_DIR;
   const groupsConfigFile = path.resolve(__dirname, '../config/groups.json');
 
   before(() => {
@@ -46,6 +49,14 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     }
     if (fs.existsSync(ratingsFile)) snapshotRatings = fs.readFileSync(ratingsFile, 'utf8');
     if (fs.existsSync(activityFile)) snapshotPlayerActivity = fs.readFileSync(activityFile, 'utf8');
+    if (fs.existsSync(activityDir)) {
+      hadActivityDir = true;
+      for (const file of fs.readdirSync(activityDir)) {
+        if (file.endsWith('.json')) {
+          snapshotActivityFiles.set(file, fs.readFileSync(path.join(activityDir, file), 'utf8'));
+        }
+      }
+    }
     if (fs.existsSync(groupsConfigFile)) snapshotGroupsConfig = fs.readFileSync(groupsConfigFile, 'utf8');
   });
 
@@ -88,6 +99,20 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     }
     if (snapshotPlayerActivity !== null) {
       try { playerActivity.save(JSON.parse(snapshotPlayerActivity)); } catch (_) { fs.writeFileSync(activityFile, snapshotPlayerActivity, 'utf8'); }
+    }
+    if (hadActivityDir) {
+      if (!fs.existsSync(activityDir)) fs.mkdirSync(activityDir, { recursive: true });
+      for (const file of fs.readdirSync(activityDir)) {
+        if (!snapshotActivityFiles.has(file)) {
+          try { fs.unlinkSync(path.join(activityDir, file)); } catch (_) {}
+        }
+      }
+      for (const [file, content] of snapshotActivityFiles.entries()) {
+        fs.writeFileSync(path.join(activityDir, file), content, 'utf8');
+      }
+      playerActivity.reload();
+    } else if (fs.existsSync(activityDir)) {
+      fs.rmSync(activityDir, { recursive: true, force: true });
     }
     if (snapshotGroupsConfig !== null) {
       fs.writeFileSync(groupsConfigFile, snapshotGroupsConfig, 'utf8');
@@ -173,6 +198,8 @@ describe('Multi-group names isolation and persisted group metadata', () => {
 
     assert.equal(namesStore.load()['g2only@lid'], undefined);
     assert.equal(fs.existsSync(g2File), false);
+    assert.equal(fs.existsSync(playerActivity.getGroupFilePath(group2Jid)), false);
+    assert.equal(fs.existsSync(playerActivity.getGroupFilePath(group1Jid)), true);
     assert.deepEqual(JSON.parse(fs.readFileSync(g1File, 'utf8')), {
       'shared@lid': {},
       'g1only@lid': {}

@@ -27,15 +27,26 @@ describe('Group Membership Synchronization', () => {
   let snapshotRatings = null;
   let snapshotPlayerActivity = null;
   let snapshotGroupsConfig = null;
+  let hadActivityDir = false;
+  const snapshotActivityFiles = new Map();
   const namesFile = path.resolve(__dirname, '../data/names.json');
   const ratingsFile = path.resolve(__dirname, '../data/ratings.json');
   const activityFile = path.resolve(__dirname, '../data/player-activity.json');
+  const activityDir = playerActivity.ACTIVITY_DIR;
   const groupsConfigFile = path.resolve(__dirname, '../config/groups.json');
 
   before(() => {
     if (fs.existsSync(namesFile)) snapshotNames = fs.readFileSync(namesFile, 'utf8');
     if (fs.existsSync(ratingsFile)) snapshotRatings = fs.readFileSync(ratingsFile, 'utf8');
     if (fs.existsSync(activityFile)) snapshotPlayerActivity = fs.readFileSync(activityFile, 'utf8');
+    if (fs.existsSync(activityDir)) {
+      hadActivityDir = true;
+      for (const file of fs.readdirSync(activityDir)) {
+        if (file.endsWith('.json')) {
+          snapshotActivityFiles.set(file, fs.readFileSync(path.join(activityDir, file), 'utf8'));
+        }
+      }
+    }
     if (fs.existsSync(groupsConfigFile)) snapshotGroupsConfig = fs.readFileSync(groupsConfigFile, 'utf8');
   });
 
@@ -62,6 +73,9 @@ describe('Group Membership Synchronization', () => {
     if (namesStore.getAllGroupMemberships) {
       namesStore.getAllGroupMemberships().clear();
     }
+    if (!groupsConfig.isGroupAllowed(allowedGroupJid)) {
+      groupsConfig.addGroup(allowedGroupJid, { name: allowedGroupName });
+    }
   });
 
   after(() => {
@@ -77,6 +91,20 @@ describe('Group Membership Synchronization', () => {
     }
     if (snapshotPlayerActivity !== null) {
       playerActivity.save(JSON.parse(snapshotPlayerActivity));
+    }
+    if (hadActivityDir) {
+      if (!fs.existsSync(activityDir)) fs.mkdirSync(activityDir, { recursive: true });
+      for (const file of fs.readdirSync(activityDir)) {
+        if (!snapshotActivityFiles.has(file)) {
+          try { fs.unlinkSync(path.join(activityDir, file)); } catch (_) {}
+        }
+      }
+      for (const [file, content] of snapshotActivityFiles.entries()) {
+        fs.writeFileSync(path.join(activityDir, file), content, 'utf8');
+      }
+      playerActivity.reload();
+    } else if (fs.existsSync(activityDir)) {
+      fs.rmSync(activityDir, { recursive: true, force: true });
     }
     if (snapshotGroupsConfig !== null) {
       fs.writeFileSync(groupsConfigFile, snapshotGroupsConfig, 'utf8');
@@ -157,7 +185,7 @@ describe('Group Membership Synchronization', () => {
       assert.ok(r.entry.rating >= 2.5);
 
       // 3. Verify playerActivity
-      const act = playerActivity.getPlayerActivity('p1@lid');
+      const act = playerActivity.getPlayerActivity('p1@lid', allowedGroupJid);
       assert.ok(act);
       assert.equal(act.name, 'Alice');
     });
@@ -171,7 +199,7 @@ describe('Group Membership Synchronization', () => {
       });
       assert.ok(namesStore.findIdByNameOrAlias('Alice'));
       assert.ok(ratings.findPlayer('Alice', 'p1@lid'));
-      assert.ok(playerActivity.getPlayerActivity('p1@lid'));
+      assert.ok(playerActivity.getPlayerActivity('p1@lid', allowedGroupJid));
 
       // Now simulate Alice leaving the group
       await groupSync.handleParticipantsUpdate(mockSock, {
@@ -183,13 +211,13 @@ describe('Group Membership Synchronization', () => {
       // Verify removed from all 3 stores
       assert.equal(namesStore.findIdByNameOrAlias('Alice'), null);
       assert.equal(ratings.findPlayer('Alice', 'p1@lid'), null);
-      assert.equal(playerActivity.load()['p1@lid'], undefined);
+      assert.equal(playerActivity.load(allowedGroupJid)['p1@lid'], undefined);
     });
 
     it('does not touch stores when event is for an unallowed group', async () => {
       namesStore.setName('p1@lid', 'Alice', [], '14155550001@s.whatsapp.net');
       ratings.setRating('p1@lid', 3.75, { name: 'Alice' });
-      playerActivity.addPlayerActivity('p1@lid', null, 'Alice');
+      playerActivity.addPlayerActivity('p1@lid', allowedGroupJid, 'Alice');
 
       // Remove from unallowed group
       await groupSync.handleParticipantsUpdate(mockSock, {
@@ -201,7 +229,7 @@ describe('Group Membership Synchronization', () => {
       // Should still be in stores because event was for an unallowed group
       assert.ok(namesStore.getName('p1@lid'));
       assert.ok(ratings.load().players['p1@lid']);
-      assert.ok(playerActivity.load()['p1@lid']);
+      assert.ok(playerActivity.load(allowedGroupJid)['p1@lid']);
     });
   });
 
@@ -245,7 +273,8 @@ describe('Group Membership Synchronization', () => {
 
       assert.ok(namesStore.findIdByNameOrAlias('Bob'));
       assert.ok(ratings.findPlayer('Bob', 'p2@lid'));
-      assert.ok(playerActivity.getPlayerActivity('p2@lid'));
+      assert.ok(playerActivity.getPlayerActivity('p2@lid', allowedGroupJid));
+      assert.ok(playerActivity.getPlayerActivity('p2@lid', secondAllowedGroupJid));
 
       // Bob leaves group 1
       await groupSync.handleParticipantsUpdate(mockSock, {
@@ -254,10 +283,11 @@ describe('Group Membership Synchronization', () => {
         action: 'remove'
       });
 
-      // Bob should STILL be in stores because he is in secondAllowedGroupJid!
+      // Bob should STILL be in names, ratings, and Group 2 activity, while removed from Group 1 activity!
       assert.ok(namesStore.findIdByNameOrAlias('Bob'));
       assert.ok(ratings.findPlayer('Bob', 'p2@lid'));
-      assert.ok(playerActivity.getPlayerActivity('p2@lid'));
+      assert.equal(playerActivity.load(allowedGroupJid)['p2@lid'], undefined);
+      assert.ok(playerActivity.load(secondAllowedGroupJid)['p2@lid']);
 
       // Now Bob leaves group 2 as well
       await groupSync.handleParticipantsUpdate(mockSock, {
@@ -269,7 +299,7 @@ describe('Group Membership Synchronization', () => {
       // Now Bob is in 0 allowed groups -> removed from stores!
       assert.equal(namesStore.findIdByNameOrAlias('Bob'), null);
       assert.equal(ratings.findPlayer('Bob', 'p2@lid'), null);
-      assert.equal(playerActivity.load()['p2@lid'], undefined);
+      assert.equal(playerActivity.load(secondAllowedGroupJid)['p2@lid'], undefined);
 
       // Clean up second allowed group
       groupsConfig.removeGroup(secondAllowedGroupJid);
@@ -283,11 +313,11 @@ describe('Group Membership Synchronization', () => {
       // 2. OldDave (former member who left the group long ago)
       namesStore.setName('charlie@lid', 'Charlie', [], '14155550003@s.whatsapp.net', 'Charlie Brown');
       ratings.setRating('charlie@lid', 4.10, { name: 'Charlie' });
-      playerActivity.addPlayerActivity('charlie@lid', null, 'Charlie');
+      playerActivity.addPlayerActivity('charlie@lid', allowedGroupJid, 'Charlie');
 
       namesStore.setName('olddave@lid', 'OldDave', [], '14155550099@s.whatsapp.net', 'Old Dave');
       ratings.setRating('olddave@lid', 3.50, { name: 'OldDave' });
-      playerActivity.addPlayerActivity('olddave@lid', null, 'OldDave');
+      playerActivity.addPlayerActivity('olddave@lid', allowedGroupJid, 'OldDave');
 
       // WhatsApp group currently contains:
       // - Charlie
@@ -327,23 +357,23 @@ describe('Group Membership Synchronization', () => {
       // 1. Charlie (existing member) should be retained with rating intact
       assert.ok(namesStore.findIdByNameOrAlias('Charlie'));
       assert.equal(ratings.getRating('charlie@lid'), 4.1);
-      assert.ok(playerActivity.getPlayerActivity('charlie@lid'));
+      assert.ok(playerActivity.load(allowedGroupJid)['charlie@lid']);
 
       // 2. Alice (new member) should be added to names, ratings, and activity
       assert.ok(namesStore.findIdByNameOrAlias('Alice'));
       assert.ok(ratings.findPlayer('Alice', 'alice@lid'));
-      assert.ok(playerActivity.getPlayerActivity('alice@lid'));
+      assert.ok(playerActivity.load(allowedGroupJid)['alice@lid']);
 
       // 3. OldDave (former member) should be pruned from names, ratings, and activity
       assert.equal(namesStore.findIdByNameOrAlias('OldDave'), null);
       assert.equal(ratings.findPlayer('OldDave', 'olddave@lid'), null);
-      assert.equal(playerActivity.load()['olddave@lid'], undefined);
+      assert.equal(playerActivity.load(allowedGroupJid)['olddave@lid'], undefined);
     });
 
     it('safely aborts and avoids pruning if 0 participants are retrieved (e.g. network failure)', async () => {
       namesStore.setName('charlie@lid', 'Charlie', [], '14155550003@s.whatsapp.net');
       ratings.setRating('charlie@lid', 4.10, { name: 'Charlie' });
-      playerActivity.addPlayerActivity('charlie@lid', null, 'Charlie');
+      playerActivity.addPlayerActivity('charlie@lid', allowedGroupJid, 'Charlie');
 
       const mockFailingSock = {
         groupMetadata: async () => null,
@@ -356,7 +386,7 @@ describe('Group Membership Synchronization', () => {
       // Charlie should NOT be deleted!
       assert.ok(namesStore.getName('charlie@lid'));
       assert.ok(ratings.load().players['charlie@lid']);
-      assert.ok(playerActivity.load()['charlie@lid']);
+      assert.ok(playerActivity.load(allowedGroupJid)['charlie@lid']);
     });
   });
 
