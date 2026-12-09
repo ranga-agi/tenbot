@@ -1,6 +1,8 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { helpText, COMMAND_HELP } = require('../lib/help');
+const { routeCommand } = require('../lib/commands/index');
+const groupsConfig = require('../lib/groupsConfig');
 
 describe('help', () => {
   it('should return general help text when no command is specified', () => {
@@ -148,5 +150,266 @@ describe('help', () => {
   it('should return general help with notice for unknown command topic', () => {
     const text = helpText('unknown_xyz_topic', false);
     assert.match(text, /Unknown command/);
+  });
+
+  describe('caller-aware filtering', () => {
+    it('filters admin, superadmin, and --group commands/options for regular group members', () => {
+      const caps = {
+        isSuperAdmin: false,
+        isAdmin: false,
+        isGroup: true,
+        isDM: false,
+        courtBookingEnabled: true,
+        tennisRecordEnabled: true
+      };
+
+      const overview = helpText(null, caps);
+      assert.match(overview, /!poll\b/);
+      assert.match(overview, /!courts\b/);
+      assert.match(overview, /!cancelpoll\b/);
+      assert.match(overview, /!certstatus\b/);
+      assert.match(overview, /!weatheralerts \[status\]/);
+
+      assert.equal(overview.includes('!groups'), false);
+      assert.equal(overview.includes('!groupconfig'), false);
+      assert.equal(overview.includes('!pausecourtbookings'), false);
+      assert.equal(overview.includes('!pauseallcourtbookings'), false);
+      assert.equal(overview.includes('!syncmembers'), false);
+      assert.equal(overview.includes('!reset '), false);
+      assert.equal(overview.includes('!clearfree'), false);
+      assert.equal(overview.includes('!cancelallpolls'), false);
+      assert.equal(overview.includes('!clearallpolls'), false);
+      assert.equal(overview.includes('!clearallrecurringpolls'), false);
+      assert.equal(overview.includes('!refreshratings'), false);
+      assert.equal(overview.includes('!suspendcert'), false);
+
+      // No --group options inside group chat
+      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather']) {
+        const topicHelp = helpText(topic, caps);
+        assert.equal(topicHelp.includes('--group='), false, `Topic "${topic}" should not advertise --group inside group chat`);
+      }
+
+      // Shared commands filter admin-only options/aliases/examples
+      const freeHelp = helpText('free', caps);
+      assert.equal(freeHelp.includes('!clearfree'), false);
+
+      const statusHelp = helpText('pollstatus', caps);
+      assert.equal(statusHelp.includes('!allpolls'), false);
+      assert.equal(statusHelp.includes('!cleanuppolls'), false);
+
+      const cancelHelp = helpText('cancelpoll', caps);
+      assert.equal(cancelHelp.includes('!cancelallpolls'), false);
+      assert.equal(cancelHelp.includes('!clearallpolls'), false);
+
+      const recHelp = helpText('recurringpoll', caps);
+      assert.equal(recHelp.includes('!clearallrecurringpolls'), false);
+      assert.equal(recHelp.includes('!pauserecurringpoll all'), false);
+
+      const ratingsHelp = helpText('ratings', caps);
+      assert.equal(ratingsHelp.includes('!refreshratings'), false);
+      assert.equal(ratingsHelp.includes('!setrating John = 3.75'), false);
+      assert.equal(ratingsHelp.includes('!setrating <player>'), false);
+      assert.equal(ratingsHelp.includes('!unsetrating John'), false);
+      assert.equal(ratingsHelp.includes('!suspendcert'), false);
+
+      const aliasHelp = helpText('alias', caps);
+      assert.equal(aliasHelp.includes('!setalias <player> = <alias>'), false);
+
+      const fullNameHelp = helpText('fullname', caps);
+      assert.equal(fullNameHelp.includes('Johnathan Smith'), false);
+
+      const certHelp = helpText('certstatus', caps);
+      assert.match(certHelp, /!certstatus/);
+      assert.equal(certHelp.includes('!suspendcert'), false);
+
+      // Admin/superadmin-only topics return Unknown command
+      for (const restricted of ['reset', 'clearfree', 'cancelallpolls', 'cleanuppolls', 'refreshratings', 'pausecourtbookings', 'suspendcert', 'groups', 'superadmin']) {
+        assert.match(helpText(restricted, caps), /Unknown command/, `Command "${restricted}" should be hidden from non-admin member`);
+      }
+    });
+
+    it('differentiates group admin in group chat vs DM and superadmin in group vs DM', () => {
+      const groupAdminCaps = {
+        isSuperAdmin: false,
+        isAdmin: true,
+        isGroup: true,
+        isDM: false,
+        courtBookingEnabled: true,
+        tennisRecordEnabled: true
+      };
+      const groupOverview = helpText(null, groupAdminCaps);
+      assert.match(groupOverview, /!pausecourtbookings \[group\]/);
+      assert.match(groupOverview, /!syncmembers/);
+      assert.match(groupOverview, /!reset\b/);
+      assert.equal(groupOverview.includes('!groups'), false);
+      assert.equal(groupOverview.includes('!pauseallcourtbookings'), false);
+      assert.equal(helpText('reset', groupAdminCaps).includes('--group='), false);
+      assert.equal(helpText('pausecourtbookings', groupAdminCaps).includes('!pauseallcourtbookings'), false);
+      assert.match(helpText('groups', groupAdminCaps), /Unknown command/);
+
+      const dmAdminCaps = { ...groupAdminCaps, isGroup: false, isDM: true };
+      assert.match(helpText('courts', dmAdminCaps), /--group=/);
+      assert.match(helpText('reset', dmAdminCaps), /--group=/);
+      assert.match(helpText('modifycourt', dmAdminCaps), /--group=/);
+      assert.match(helpText('groups', dmAdminCaps), /Unknown command/);
+
+      const dmMemberCaps = {
+        isSuperAdmin: false,
+        isAdmin: false,
+        isGroup: false,
+        isDM: true,
+        courtBookingEnabled: true,
+        tennisRecordEnabled: true
+      };
+      assert.match(helpText('poll', dmMemberCaps), /Unknown command/);
+      assert.match(helpText('modifycourt', dmMemberCaps), /Unknown command/);
+      assert.match(helpText('courts', dmMemberCaps), /--group=/);
+      assert.equal(helpText('cancelcourt', dmMemberCaps).includes('--group='), false);
+
+      const groupSuperCaps = {
+        isSuperAdmin: true,
+        isAdmin: true,
+        isGroup: true,
+        isDM: false,
+        courtBookingEnabled: true,
+        tennisRecordEnabled: true
+      };
+      assert.match(helpText('groups', groupSuperCaps), /Unknown command/);
+      assert.match(helpText('superadmin', groupSuperCaps), /Unknown command/);
+      assert.match(helpText(null, groupSuperCaps), /!pauseallcourtbookings/);
+      assert.equal(helpText(null, groupSuperCaps).includes('!groups –'), false);
+
+      const dmSuperCaps = { ...groupSuperCaps, isGroup: false, isDM: true };
+      assert.match(helpText('groups', dmSuperCaps), /Group List & IDs/);
+      assert.match(helpText('superadmin', dmSuperCaps), /Superadmin Group Management/);
+    });
+
+    it('hides court and TennisRecord commands/options when disabled for group', () => {
+      const noFeaturesAdminCaps = {
+        isSuperAdmin: false,
+        isAdmin: true,
+        isGroup: true,
+        isDM: false,
+        courtBookingEnabled: false,
+        tennisRecordEnabled: false
+      };
+
+      const overview = helpText(null, noFeaturesAdminCaps);
+      assert.equal(overview.includes('Courts & Club'), false);
+      assert.equal(overview.includes('!courts'), false);
+      assert.equal(overview.includes('!bookcourt'), false);
+      assert.equal(overview.includes('!releasecourt'), false);
+      assert.equal(overview.includes('!refreshratings'), false);
+      assert.equal(overview.includes('!certstatus'), false);
+      assert.equal(overview.includes('--courts-strategy'), false);
+      assert.match(overview, /!poll \[size\/opt-in/);
+      assert.match(overview, /!reset\b/);
+
+      for (const hiddenCmd of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'releasecourt', 'pausecourtbookings', 'certstatus', 'trconfig', 'refreshratings']) {
+        assert.match(helpText(hiddenCmd, noFeaturesAdminCaps), /Unknown command/, `Command "${hiddenCmd}" should be hidden when disabled`);
+      }
+
+      const pollHelp = helpText('poll', noFeaturesAdminCaps);
+      assert.equal(pollHelp.includes('--courts-strategy'), false);
+      assert.equal(pollHelp.includes('--pre-book-courts'), false);
+      assert.equal(pollHelp.includes('--booking-duration'), false);
+      assert.equal(pollHelp.includes('--look-around'), false);
+      assert.equal(pollHelp.includes('SCVCC'), false);
+      assert.match(pollHelp, /--pin/);
+
+      const recHelp = helpText('recurringpoll', noFeaturesAdminCaps);
+      assert.equal(recHelp.includes('--booking-strategy'), false);
+      assert.equal(recHelp.includes('advancedbookings'), false);
+      assert.match(recHelp, /!recurringpolls/);
+
+      const ratingsHelp = helpText('ratings', noFeaturesAdminCaps);
+      assert.equal(ratingsHelp.includes('!refreshratings'), false);
+      assert.equal(ratingsHelp.includes('!trconfig'), false);
+      assert.equal(ratingsHelp.includes('!certstatus'), false);
+
+      const fullNameHelp = helpText('fullname', noFeaturesAdminCaps);
+      assert.equal(fullNameHelp.includes('TennisRecord'), false);
+    });
+
+    it('resolves caller role, chat type, and group feature flags through routeCommand', async () => {
+      const origGetConfig = groupsConfig.getGroupConfig;
+      const origIsCourt = groupsConfig.isCourtBookingEnabled;
+      const origIsTR = groupsConfig.isTennisRecordEnabled;
+      const origIsSuper = groupsConfig.isSuperAdmin;
+      const origIsAllowed = groupsConfig.isGroupAllowed;
+
+      const groupNoCourts = '999000111@g.us';
+      const memberJid = '11111@s.whatsapp.net';
+      const adminJid = '22222@s.whatsapp.net';
+      const superJid = '33333@s.whatsapp.net';
+
+      const fakeSock = {
+        groupMetadata: async (jid) => ({
+          id: jid,
+          subject: 'NoCourts Casual',
+          participants: [
+            { id: memberJid, admin: null },
+            { id: adminJid, admin: 'admin' }
+          ]
+        }),
+        groupFetchAllParticipating: async () => ({
+          [groupNoCourts]: {
+            id: groupNoCourts,
+            subject: 'NoCourts Casual',
+            participants: [
+              { id: memberJid, admin: null },
+              { id: adminJid, admin: 'admin' }
+            ]
+          }
+        })
+      };
+
+      const dummyCtx = {
+        chatHistories: new Map(),
+        activePolls: new Map(),
+        latestPollIdByChat: new Map(),
+        recurringPolls: new Map()
+      };
+
+      try {
+        groupsConfig.getGroupConfig = (jid) => jid === groupNoCourts ? { name: 'NoCourts Casual', courtBookingEnabled: false, tennisRecordEnabled: false } : {};
+        groupsConfig.isCourtBookingEnabled = (jid) => jid !== groupNoCourts;
+        groupsConfig.isTennisRecordEnabled = (jid) => jid !== groupNoCourts;
+        groupsConfig.isSuperAdmin = (jid) => jid === superJid;
+        groupsConfig.isGroupAllowed = (jid) => jid === groupNoCourts;
+
+        // Non-admin member in group without courts or TR
+        const memberGroupHelp = await routeCommand(fakeSock, '!help', groupNoCourts, 'Member', { key: { remoteJid: groupNoCourts, participant: memberJid } }, dummyCtx);
+        assert.equal(memberGroupHelp.includes('Courts & Club'), false);
+        assert.equal(memberGroupHelp.includes('!reset '), false);
+        assert.equal(memberGroupHelp.includes('!refreshratings'), false);
+        assert.equal(memberGroupHelp.includes('!certstatus'), false);
+        assert.equal(memberGroupHelp.includes('!groups'), false);
+
+        const memberCourtsHelp = await routeCommand(fakeSock, '!help courts', groupNoCourts, 'Member', { key: { remoteJid: groupNoCourts, participant: memberJid } }, dummyCtx);
+        assert.match(memberCourtsHelp, /Unknown command/);
+
+        // Admin in same group: sees !reset, still no courts/TR/--group/!groups
+        const adminGroupHelp = await routeCommand(fakeSock, '!help', groupNoCourts, 'Admin', { key: { remoteJid: groupNoCourts, participant: adminJid } }, dummyCtx);
+        assert.match(adminGroupHelp, /!reset\b/);
+        assert.equal(adminGroupHelp.includes('Courts & Club'), false);
+        assert.equal(adminGroupHelp.includes('!groups'), false);
+
+        // Superadmin in DM: sees !groups and --group
+        const superDmHelp = await routeCommand(fakeSock, '!help groups', superJid, 'Super', { key: { remoteJid: superJid } }, dummyCtx);
+        assert.match(superDmHelp, /Group List & IDs/);
+
+        // Superadmin in DM targeting NoCourts Casual via --group
+        const superDmTargetedPollHelp = await routeCommand(fakeSock, '!help poll --group="NoCourts Casual"', superJid, 'Super', { key: { remoteJid: superJid } }, dummyCtx);
+        assert.match(superDmTargetedPollHelp, /Create Match Poll/);
+        assert.equal(superDmTargetedPollHelp.includes('--courts-strategy'), false);
+      } finally {
+        groupsConfig.getGroupConfig = origGetConfig;
+        groupsConfig.isCourtBookingEnabled = origIsCourt;
+        groupsConfig.isTennisRecordEnabled = origIsTR;
+        groupsConfig.isSuperAdmin = origIsSuper;
+        groupsConfig.isGroupAllowed = origIsAllowed;
+      }
+    });
   });
 });
