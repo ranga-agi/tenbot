@@ -743,6 +743,93 @@ describe('Multi-Time Poll Feature', () => {
       assert.ok(simOut.includes('Multi-time (2 time options'));
     });
 
+    it('parses "at <postTime>", relative "at 1 day before at 6pm", and --post-time without polluting timeSlots', () => {
+      const p1 = parseRecurringPollText('!recurringpoll 4 8am, 9:30am, 4pm on weekends at 1 day before at 6pm');
+      assert.equal(p1.size, 4);
+      assert.equal(p1.days, 'weekends');
+      assert.equal(p1.postTime, '1 day before at 6pm');
+      assert.equal(p1.timeSlots.length, 3);
+      assert.deepEqual(p1.timeSlots.map((s) => s.timeWord), ['8am', '9:30am', '4pm']);
+
+      const p2 = parseRecurringPollText('!recurringpoll 8am(4), 9:30am(8) on saturday at 8am --single-vote');
+      assert.equal(p2.days, 'sat');
+      assert.equal(p2.postTime, '8am');
+      assert.equal(p2.multiVote, false);
+      assert.equal(p2.timeSlots.length, 2);
+      assert.deepEqual(p2.timeSlots.map((s) => s.size), [4, 8]);
+
+      const p3 = parseRecurringPollText('!recurringpoll 4 8:30am+, 7pm+ on weekends at 1 day before at 6pm');
+      assert.equal(p3.postTime, '1 day before at 6pm');
+      assert.equal(p3.timeSlots.length, 2);
+      assert.deepEqual(p3.timeSlots.map((s) => s.timeDisplay), ['8:30 AM+', '7 PM+']);
+
+      const p4 = parseRecurringPollText('!recurringpoll 4 8am, 9:30am, 4pm on weekdays --post-time="7am"');
+      assert.equal(p4.postTime, '7am');
+      assert.equal(p4.days, 'weekdays');
+      assert.equal(p4.timeSlots.length, 3);
+
+      const p5 = parseRecurringPollText('!recurringpoll 4 8am, 9:30am, 4pm on weekends');
+      assert.equal(p5.postTime, null);
+      assert.equal(p5.timeSlots.length, 3);
+    });
+
+    it('formats relative today/tomorrow multi-day recurring slots using actual weekday names (e.g. Wed, Thu / Sat, Sun)', async () => {
+      const parsed = parseRecurringPollText(
+        '!recurringpoll today 4pm 4:30pm 7pm+ tomorrow 6:30am 8:30am+ every day at 10am --pin --no-reminders'
+      );
+      assert.equal(parsed.postTime, '10am');
+      assert.equal(parsed.days, 'everyday');
+      assert.equal(parsed.timeSlots.length, 5);
+
+      const recurringPolls = new Map();
+      await scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363403838804497@g.us',
+        sender: 'Pramod',
+        senderJid: '11111@s.whatsapp.net',
+        params: parsed
+      });
+      const sched = [...recurringPolls.values()][0];
+      const sent = [];
+      const mockSock = {
+        sendMessage: async (jid, content) => {
+          sent.push(content);
+          return {
+            key: { remoteJid: jid, id: `sim_wd_${sent.length}`, fromMe: true },
+            message: {
+              pollCreationMessage: {
+                name: content.poll.name,
+                options: content.poll.values.map((v) => ({ optionName: v })),
+                selectableOptionsCount: content.poll.selectableCount
+              }
+            }
+          };
+        }
+      };
+
+      await simulateRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        scheduleId: sched.id,
+        chatId: '120363403838804497@g.us',
+        targetDayOrDate: 'Saturday',
+        sender: 'Pramod',
+        senderJid: '11111@s.whatsapp.net'
+      });
+
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].poll.name, '🎾 [Simulation] Sat / Sun (Vote for time(s))');
+      assert.deepEqual(sent[0].poll.values, [
+        'Sat 4 PM',
+        'Sat 4:30 PM',
+        'Sat 7 PM+',
+        'Sun 6:30 AM',
+        'Sun 8:30 AM+',
+        "No / Can't play"
+      ]);
+    });
+
     it('aborts without saving phantom sim_multi_ poll if live sock.sendMessage throws', async () => {
       let persisted = false;
       const activePolls = new Map();

@@ -208,6 +208,15 @@ describe('recurringPolls', () => {
       assert.equal(parsed.size, 8);
       assert.equal(parsed.matchTime, '7pm');
       assert.equal(parsed.days.toLowerCase(), 'mon-thu');
+      assert.equal(parsed.postTime, '1:15pm');
+      assert.equal(parsed.timeSlots, null);
+
+      const modAt = parseRecurringPollText('!modifyrecurringpoll rec_1 8 6pm at 7am mon-thu');
+      assert.equal(modAt.updates.size, 8);
+      assert.equal(modAt.updates.matchTime, '6pm');
+      assert.equal(modAt.updates.postTime, '7am');
+      assert.equal(modAt.updates.days, 'mon-thu');
+      assert.equal(modAt.updates.timeSlots, null);
     });
 
     it('should parse --pre-allocate-slots in recurring poll command', () => {
