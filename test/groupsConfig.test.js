@@ -51,6 +51,11 @@ const {
   getScoresRetentionMonths,
   parseScoresRetentionMonths,
   formatScoresRetentionLabel,
+  DEFAULT_PLAYER_RATING,
+  parseDefaultRating,
+  normalizeDefaultRating,
+  formatDefaultRatingLabel,
+  getDefaultRating,
   getSuperAdminLids
 } = require('../lib/groupsConfig');
 const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
@@ -829,6 +834,89 @@ describe('groupsConfig', () => {
         assert.equal(raw.groups[groupA].chatHistoryRetentionDays, undefined);
         assert.equal(raw.groups[groupA].pollStateRetentionDays, undefined);
         assert.equal(raw.groups[groupA].scoresRetentionMonths, undefined);
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('defaultRating per-group configuration', () => {
+    it('defaults to 3.0, validates [2.5, 4.5], supports defaults inheritance, updateGroupConfig, reset, and formatting', async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000099991@g.us';
+        const groupB = '120363000000099992@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(DEFAULT_PLAYER_RATING, 3.0);
+        assert.equal(getGroupConfig().defaultRating, 3.0);
+        assert.equal(getDefaultRating(null), 3.0);
+        assert.equal(parseDefaultRating('3.75'), 3.75);
+        assert.equal(parseDefaultRating('3.756'), 3.76);
+        assert.equal(parseDefaultRating('2.4'), undefined);
+        assert.equal(parseDefaultRating('4.6'), undefined);
+        assert.equal(parseDefaultRating('default'), null);
+        assert.equal(normalizeDefaultRating(null, 3.25), 3.25);
+        assert.equal(formatDefaultRatingLabel(3.5), '3.50');
+
+        const addedA = addGroup(groupA, {
+          name: 'DefaultRatingGroupA',
+          defaultRating: '3.75'
+        });
+        assert.equal(addedA.defaultRating, 3.75);
+        assert.equal(getDefaultRating(groupA), 3.75);
+        assert.equal(getGroupConfig(groupA).defaultRating, 3.75);
+
+        const addedB = addGroup(groupB, {
+          name: 'DefaultRatingGroupB'
+        });
+        assert.equal(addedB.defaultRating, undefined);
+        assert.equal(getDefaultRating(groupB), 3.0);
+
+        assert.throws(() => addGroup('120363000000099993@g.us', { name: 'BadGroup', defaultRating: '2.0' }), /Invalid default rating/);
+        assert.throws(() => updateGroupConfig(groupA, { defaultRating: '4.6' }), /Invalid default rating/);
+        assert.throws(() => updateGroupConfig(groupA, { defaultRating: 'abc' }), /Invalid default rating/);
+
+        assert.match(formatGroupConfig(groupA), /\*Default Rating:\* 3\.75/);
+        assert.match(formatGroupConfig(groupB), /\*Default Rating:\* 3\.00/);
+        assert.match(formatAllGroupsConfig(), /• Default Rating: 3\.00/);
+
+        // Alias normalization + canonical storage
+        updateGroupConfig(groupA, { initialRating: '4.0' });
+        assert.equal(getDefaultRating(groupA), 4.0);
+        assert.equal(loadRawConfig().groups[groupA].initialRating, undefined);
+        assert.equal(loadRawConfig().groups[groupA].defaultRating, 4.0);
+
+        // Reset to 'default' removes group override and inherits defaults.defaultRating
+        updateGroupConfig(groupA, { defaultRating: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].defaultRating, undefined);
+
+        const cfg = loadRawConfig();
+        cfg.defaults.defaultRating = 3.5;
+        saveRawConfig(cfg);
+        assert.equal(getDefaultRating(null), 3.5);
+        assert.equal(getDefaultRating(groupA), 3.5);
+        assert.equal(getDefaultRating(groupB), 3.5);
+        assert.match(formatAllGroupsConfig(), /• Default Rating: 3\.50/);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig DefaultRatingGroupA defaultRating=4.25', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Default Rating:\* 4\.25/);
+          assert.equal(getDefaultRating(groupA), 4.25);
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'DefaultRatingGroupA', defaultRating: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Default Rating:\* 3\.50/);
+          assert.equal(loadRawConfig().groups[groupA].defaultRating, undefined);
+        }
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
         else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);

@@ -828,5 +828,173 @@ describe('ratings', () => {
         groupsConfig.reloadConfig();
       }
     });
+
+    it("respects per-group defaultRating across getRating, getRatingMap, resetRating, unsetRating, applyResult, ensureRated, lookup fallbacks, matchups, and commands", async () => {
+      const fs = require("node:fs");
+      const { GROUPS_FILE } = require("../lib/paths");
+      const groupsConfig = require("../lib/groupsConfig");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const matchups = require("../lib/matchups");
+      const tennisRecord = require("../lib/tennisRecord");
+      const { handlePlayerCommand } = require("../lib/commands/player");
+
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+
+      const group350Jid = "120363000000093501@g.us";
+      const group400Jid = "120363000000094001@g.us";
+      const groupTrFallbackJid = "120363000000093751@g.us";
+
+      const playerA = "94001000000001@lid";
+      const playerB = "94001000000002@lid";
+      const playerC = "94001000000003@lid";
+      const playerD = "94001000000004@lid";
+      const playerTrFail = "94001000000005@lid";
+
+      tennisRecord.config.isEnabled = () => true;
+      tennisRecord.fetchTennisRecordRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "not_found"
+      });
+
+      try {
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true, defaultRating: 3.25 },
+          groups: {
+            [group350Jid]: { name: "Group 3.5", tennisRecordEnabled: false, defaultRating: 3.5 },
+            [group400Jid]: { name: "Group 4.0", tennisRecordEnabled: false, defaultRating: 4.0 },
+            [groupTrFallbackJid]: { name: "Group 3.75 TR", tennisRecordEnabled: true, defaultRating: 3.75 }
+          }
+        });
+
+        namesStore.save({
+          [playerA]: { name: "DR Player A", fullName: "DR Player A", groups: { [group350Jid]: {} } },
+          [playerB]: { name: "DR Player B", fullName: "DR Player B", groups: { [group350Jid]: {} } },
+          [playerC]: { name: "DR Player C", fullName: "DR Player C", groups: { [group400Jid]: {} } },
+          [playerD]: { name: "DR Player D", fullName: "DR Player D", groups: { [group400Jid]: {} } },
+          [playerTrFail]: { name: "DR Fallback", fullName: "DR Fallback", groups: { [groupTrFallbackJid]: {} } }
+        });
+
+        const data = ratings.load();
+        for (const id of [playerA, playerB, playerC, playerD, playerTrFail]) {
+          delete data.players[id];
+        }
+
+        // 1. Unrated players resolve group defaultRating via getDefaultRating, getRating, getRatingMap
+        assert.equal(ratings.getDefaultRating(null, null), 3.25);
+        assert.equal(ratings.getDefaultRating(null, group350Jid), 3.5);
+        assert.equal(ratings.getDefaultRating(null, group400Jid), 4.0);
+        assert.equal(ratings.getDefaultRating(playerA, null), 3.5);
+        assert.equal(ratings.getRating("DR Player A", null, group350Jid), 3.5);
+        assert.equal(ratings.getRating("DR Player C", null, group400Jid), 4.0);
+
+        const rMap = ratings.getRatingMap(["DR Player A", "DR Player C"], group400Jid);
+        assert.equal(rMap.get("DR Player C"), 4.0);
+        // Explicit chatId overrides unrated fallback cleanly
+        assert.equal(rMap.get("DR Player A"), 4.0);
+
+        // 2. Matchups pass chatId into getRatingMap for unrated players
+        const draw = matchups.generateMatchups(
+          [
+            { id: playerA, name: "DR Player A" },
+            { id: playerB, name: "DR Player B" },
+            { id: "94001000000099@lid", name: "Rated Pro" },
+            { id: "94001000000098@lid", name: "DR Extra" }
+          ],
+          { chatId: group400Jid }
+        );
+        assert.equal(draw.type, "doubles");
+
+        // 3. resetRating & unsetRating use the group's defaultRating when not explicitly overridden
+        const unsetRes = ratings.unsetRating(playerA, null, { chatId: group350Jid });
+        assert.equal(unsetRes.rating, 3.5);
+        assert.equal(data.players[playerA].rating, 3.5);
+
+        ratings.setRating(playerA, 4.2, { jid: playerA });
+        const resetRes = await ratings.resetRating(playerA, { chatId: group350Jid });
+        assert.equal(resetRes.rating, 3.5);
+        assert.equal(data.players[playerA].rating, 3.5);
+
+        // 4. applyResult uses group defaultRating as baseline for unrated players
+        const applyRes = ratings.applyResult(["DR Player C"], ["DR Player D"], [[6, 4]], group400Jid);
+        assert.equal(applyRes.changes[0].from, 4.0);
+        assert.equal(applyRes.changes[1].from, 4.0);
+        assert.ok(applyRes.changes[0].to > 4.0);
+        assert.ok(applyRes.changes[1].to < 4.0);
+
+        // 5. TennisRecord failure in ensureRated falls back to group's defaultRating (3.75) and alerts with 3.75
+        const sentAlerts = [];
+        const mockSock = {
+          groupMetadata: async () => ({
+            id: group350Jid,
+            participants: [{ id: "14085559999@s.whatsapp.net", lid: playerB, admin: "admin" }]
+          }),
+          sendMessage: async (jid, content) => {
+            sentAlerts.push({ jid, content });
+            return { key: { id: "alert-dr" } };
+          }
+        };
+        const origSuper = process.env.SUPERADMIN_ACCOUNT;
+        process.env.SUPERADMIN_ACCOUNT = "1234567890@lid";
+        ratings.clearAlertsCache();
+        ratings.setBotSocket(mockSock);
+
+        try {
+          await ratings.ensureRated([{ name: "DR Fallback", lid: playerTrFail }], { chatId: groupTrFallbackJid });
+          assert.equal(data.players[playerTrFail].rating, 3.75);
+          assert.ok(sentAlerts.length >= 1);
+          assert.match(sentAlerts[0].content.text, /3\.75/);
+        } finally {
+          if (origSuper !== undefined) process.env.SUPERADMIN_ACCOUNT = origSuper;
+          else delete process.env.SUPERADMIN_ACCOUNT;
+          ratings.setBotSocket(null);
+          ratings.clearAlertsCache();
+        }
+
+        // 6. get_ratings tool & !unsetrating / !resetrating commands respect the group's defaultRating
+        const { executePlayerTool } = require("../lib/commands/player");
+        const getRatingsOut = await executePlayerTool(mockSock, "get_ratings", { player: "DR Player B" }, playerB, "DR Player B", group350Jid);
+        assert.match(getRatingsOut, /default starting rating is 3\.50/);
+
+        delete data.players[playerB];
+        const unsetCmdOut = await handlePlayerCommand(mockSock, "!unsetrating", group350Jid, "DR Player B", playerB);
+        assert.match(unsetCmdOut, /3\.50/);
+        assert.equal(data.players[playerB].rating, 3.5);
+
+        const resetCmdOut = await handlePlayerCommand(mockSock, "!resetrating", group350Jid, "DR Player B", playerB);
+        assert.match(resetCmdOut, /3\.50/);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+
+        for (const cg of [group350Jid, group400Jid, groupTrFallbackJid]) {
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        const reloadedRatings = ratings.loadFromDisk();
+        ratings.load().players = reloadedRatings.players;
+
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
   });
 });

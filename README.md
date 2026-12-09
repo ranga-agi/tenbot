@@ -184,7 +184,7 @@ Set 2:
 ## Player Ratings, Profiles & Activity
 
 Every player carries a rating between **2.50 and 4.50**, formatted to two decimals:
-- **Initial Rating**: When a player is first encountered, the bot looks up their estimated dynamic rating or NTRP benchmark rating on [TennisRecord.com](https://www.tennisrecord.com/). If not found, their rating starts at **3.0**.
+- **Initial Rating**: When a player is first encountered, the bot looks up their estimated dynamic rating or NTRP benchmark rating on [TennisRecord.com](https://www.tennisrecord.com/). If not found (or if `tennisRecordEnabled` is `false`), their rating starts at the group's configured `defaultRating` (default **3.0**).
 - **Bi-Weekly Sync & Profiles**: Set your full name for TennisRecord lookup with `!fullname` (admin `!setfullname`), manage nicknames with `!alias` / `!aliases` / `!deletealias`, and sync group membership with `!syncmembers`.
 - **User Rating Adjustments**: Users can update their own rating anytime:
   - `@tenbot my rating is 4.0` or `@tenbot set my rating to 3.5`

@@ -1,6 +1,7 @@
 {
   "defaults": {
     "sport": "tennis",
+    "defaultRating": 3.0,
     "courtBookingEnabled": true,
     "autoMatchups": true,
     "inactivityPeriod": 12,
@@ -24,6 +25,7 @@
   "groups": {
     "xxxxxxxx@g.us": {
       "name": "xxxxxxxx",
+      "defaultRating": 3.0,
       "courtBookingEnabled": true,
       "courtConfig": "SCVCC",
       "tentativeBookingTitles": [
