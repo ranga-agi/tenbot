@@ -66,7 +66,7 @@ If no number of players is specified (e.g. `!poll tomorrow 9am` or `@tenbot crea
 - When ready, say `@tenbot generate matchups` (or `!matchups`, `!draw`, `!rematch`), and the bot generates singles (for 2 Yes voters) or doubles rotations (for 4, 8, 12... Yes voters), ignoring anyone who voted "No".
 
 ### 3. Multi-Time Polls
-Specify comma-separated play times or days (e.g. `!poll Saturday 8am, 9:30am, 4pm` or with per-slot limits `!poll Saturday 8am(4), 9:30am(8), 4pm(unlimited)`):
+Specify comma-separated play times or days (e.g. `!poll Saturday 8am, 9:30am, 4pm`, or with `+` for "or later" `!poll Saturday 8:30am+, 7pm+`, or with per-slot limits `!poll Saturday 8:30am+(4), 9:30am(8), 4pm(unlimited)`):
 - Includes each time option plus `"No, can't play"`.
 - Supports `--single-vote` vs `--multi-vote` (default), and `--single-session` (default: avoids placing a player in multiple slot lineups) vs `--independent-sessions`.
 - Matchups and internal slot caps can target a specific time slot (e.g. `!matchups 9am`, `!setslots 9:30am 4`).

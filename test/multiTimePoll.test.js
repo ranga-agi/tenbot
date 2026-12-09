@@ -11,6 +11,8 @@ const {
   generateMatchupsFromPoll,
   checkPendingLineupGenerations,
   handleSetPollSlots,
+  handleReleasePollCourts,
+  handleModifyPollInstance,
   pollStatusText
 } = require('../lib/commands/poll');
 const {
@@ -785,6 +787,421 @@ describe('Multi-Time Poll Feature', () => {
       assert.equal(latestPollIdByChat.size, 0);
       assert.equal(messageStore.size, 0);
       assert.equal(persisted, false);
+    });
+  });
+
+  describe('Trailing "+" ("or later") Multi-Time Slots', () => {
+    it('parses + in string and array specs with and without per-slot capacities', () => {
+      const s1 = parseMultiTimeSlots('Saturday 8:30am+, 7pm+', 'Saturday', null);
+      assert.ok(Array.isArray(s1));
+      assert.equal(s1.length, 2);
+      assert.equal(s1[0].timeWord, '8:30am');
+      assert.equal(s1[0].timeDisplay, '8:30 AM+');
+      assert.equal(s1[0].orLater, true);
+      assert.equal(s1[0].size, null);
+      assert.equal(s1[1].timeWord, '7pm');
+      assert.equal(s1[1].timeDisplay, '7 PM+');
+      assert.equal(s1[1].orLater, true);
+
+      const s2 = parseMultiTimeSlots('8:30am+(4), 7pm+(8), 9:30pm', null, null);
+      assert.equal(s2.length, 3);
+      assert.equal(s2[0].timeWord, '8:30am');
+      assert.equal(s2[0].timeDisplay, '8:30 AM+');
+      assert.equal(s2[0].orLater, true);
+      assert.equal(s2[0].size, 4);
+      assert.equal(s2[1].timeWord, '7pm');
+      assert.equal(s2[1].timeDisplay, '7 PM+');
+      assert.equal(s2[1].orLater, true);
+      assert.equal(s2[1].size, 8);
+      assert.equal(s2[2].timeWord, '9:30pm');
+      assert.equal(s2[2].timeDisplay, '9:30 PM');
+      assert.equal(s2[2].orLater, false);
+
+      const s3 = parseMultiTimeSlots('Sat 8:30am+:4, 19:00+ (unlimited)', null, null);
+      assert.equal(s3.length, 2);
+      assert.equal(s3[0].timeWord, '8:30am');
+      assert.equal(s3[0].timeDisplay, '8:30 AM+');
+      assert.equal(s3[0].orLater, true);
+      assert.equal(s3[0].size, 4);
+      assert.equal(s3[1].timeWord, '7pm');
+      assert.equal(s3[1].timeDisplay, '7 PM+');
+      assert.equal(s3[1].orLater, true);
+      assert.equal(s3[1].size, null);
+
+      const s4 = parseMultiTimeSlots([
+        { time: '8:30am+', size: 4 },
+        { time: '7pm', orLater: true, size: 8 }
+      ]);
+      assert.equal(s4.length, 2);
+      assert.equal(s4[0].timeWord, '8:30am');
+      assert.equal(s4[0].timeDisplay, '8:30 AM+');
+      assert.equal(s4[0].orLater, true);
+      assert.equal(s4[1].timeWord, '7pm');
+      assert.equal(s4[1].timeDisplay, '7 PM+');
+      assert.equal(s4[1].orLater, true);
+    });
+
+    it('parses !poll commands with + without leaking per-slot sizes or breaking postTime', () => {
+      const parsed1 = parsePollCreationText('!poll Saturday 8:30am+(4), 7pm+(8)');
+      assert.ok(parsed1);
+      assert.equal(parsed1.size, null);
+      assert.equal(parsed1.timeSlots.length, 2);
+      assert.equal(parsed1.timeSlots[0].timeDisplay, '8:30 AM+');
+      assert.equal(parsed1.timeSlots[0].orLater, true);
+      assert.equal(parsed1.timeSlots[0].size, 4);
+      assert.equal(parsed1.timeSlots[1].timeDisplay, '7 PM+');
+      assert.equal(parsed1.timeSlots[1].orLater, true);
+      assert.equal(parsed1.timeSlots[1].size, 8);
+
+      const parsed2 = parsePollCreationText('!poll 4 Saturday 8:30am+, 7pm+ at 8am');
+      assert.ok(parsed2);
+      assert.equal(parsed2.size, 4);
+      assert.equal(parsed2.postTime, '8am');
+      assert.equal(parsed2.timeSlots.length, 2);
+      assert.equal(parsed2.timeSlots[0].timeDisplay, '8:30 AM+');
+      assert.equal(parsed2.timeSlots[1].timeDisplay, '7 PM+');
+    });
+
+    it('renders + labels, uses clean SCVCC queryTime, and supports matchups, setslots, releasecourt, and modifyPollInstance', async () => {
+      namesStore.setName('p1@s.whatsapp.net', 'Alice');
+      namesStore.setName('p2@s.whatsapp.net', 'Bob');
+      namesStore.setName('p3@s.whatsapp.net', 'Charlie');
+      namesStore.setName('p4@s.whatsapp.net', 'Dave');
+
+      const origCheck = scvcc.checkCourtAvailability;
+      const origBookings = scvcc.getCourtBookings;
+      const origBook = scvcc.bookCourt;
+      const queriedTimes = [];
+      scvcc.checkCourtAvailability = async (opts) => {
+        queriedTimes.push(opts.time);
+        return { slots: [{ time: opts.time, courts: [{ court: 'Court 1', status: 'available', availableMinutes: 90 }] }] };
+      };
+      scvcc.getCourtBookings = async () => ({ bookings: [] });
+      scvcc.bookCourt = async () => ({ success: false, error: 'mocked_in_test' });
+
+      try {
+        const parsed = parsePollCreationText('!poll Saturday 8:30am+(4), 7pm+(4) --courts-strategy=lookup');
+        const sentPayloads = [];
+        let pollSeq = 0;
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          groupMetadata: async (jid) => ({
+            id: jid,
+            subject: 'Test Tennis Group',
+            participants: [{ id: '11111@s.whatsapp.net', admin: 'admin' }]
+          }),
+          sendMessage: async (jid, content) => {
+            sentPayloads.push(content);
+            if (content.poll) {
+              pollSeq++;
+              return {
+                key: { remoteJid: jid, id: `plus_poll_${pollSeq}`, fromMe: true },
+                message: {
+                  pollCreationMessage: {
+                    name: content.poll.name,
+                    options: content.poll.values.map((v) => ({ optionName: v })),
+                    selectableOptionsCount: content.poll.selectableCount
+                  }
+                }
+              };
+            }
+            return { key: { remoteJid: jid, id: `msg_${Date.now()}` } };
+          }
+        };
+
+        const activePolls = new Map();
+        const messageStore = new Map();
+        const latestPollIdByChat = new Map();
+        const context = {
+          activePolls,
+          recurringPolls: new Map(),
+          messageStore,
+          latestPollIdByChat,
+          persistPolls: () => {}
+        };
+
+        const res = await createMatchPoll(
+          mockSock,
+          '120363403838804497@g.us',
+          parsed.size,
+          parsed.when,
+          parsed.dayWord,
+          parsed.timeWord,
+          'Pramod',
+          '11111@s.whatsapp.net',
+          true,
+          null,
+          false,
+          true,
+          false,
+          true,
+          false,
+          false,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          context,
+          { timeSlots: parsed.timeSlots, courtsStrategy: 'lookup', lineupGeneration: 'none' }
+        );
+
+        assert.ok(!res.err, res.err);
+        assert.ok(queriedTimes.includes('8:30am'));
+        assert.ok(queriedTimes.includes('7pm'));
+        assert.ok(queriedTimes.every((t) => !String(t).includes('+')));
+
+        const createdPollPayload = sentPayloads.find((p) => p.poll).poll;
+        assert.deepEqual(createdPollPayload.values, ['8:30 AM+ (4 spots)', '7 PM+ (4 spots)', "No / Can't play"]);
+
+        const state = activePolls.get('plus_poll_1');
+        assert.equal(state.timeSlots[0].timeWord, '8:30am');
+        assert.equal(state.timeSlots[0].queryTime, '8:30am');
+        assert.equal(state.timeSlots[0].timeDisplay, '8:30 AM+');
+        assert.equal(state.timeSlots[0].orLater, true);
+
+        const statusMsg = pollStatusText('120363403838804497@g.us', {}, context);
+        assert.ok(statusMsg.includes('8:30 AM+'));
+        assert.ok(statusMsg.includes('7 PM+'));
+
+        // Vote all 4 players into 8:30 AM+ (4 spots)
+        const optPlusHash = hashOptionName('8:30 AM+ (4 spots)');
+        await processPollVoteEvent(
+          mockSock,
+          { remoteJid: '120363403838804497@g.us', id: 'plus_poll_1' },
+          ['p1@s.whatsapp.net', 'p2@s.whatsapp.net', 'p3@s.whatsapp.net', 'p4@s.whatsapp.net'].map((voter, idx) => ({
+            pollUpdateMessageKey: { participant: voter },
+            vote: { selectedOptions: [optPlusHash] },
+            senderTimestampMs: 1000 + idx * 1000
+          })),
+          context
+        );
+
+        // !setslots targeting 8:30am+
+        const setSlotsReply = await handleSetPollSlots(
+          mockSock,
+          '120363403838804497@g.us',
+          'Pramod',
+          '11111@s.whatsapp.net',
+          '8:30am+',
+          '8',
+          context
+        );
+        assert.ok(setSlotsReply.includes('8:30 AM+'));
+        assert.equal(state.timeSlots[0].size, 8);
+        assert.equal(state.timeSlots[1].size, 4);
+
+        // !matchups targeting 8:30am+
+        const payloadCountBeforeMatchups = sentPayloads.length;
+        const matchupsMsg = await generateMatchupsFromPoll(
+          mockSock,
+          '120363403838804497@g.us',
+          null,
+          '8:30am+',
+          {},
+          context
+        );
+        assert.equal(matchupsMsg, null);
+        const sentMatchupTexts = sentPayloads.slice(payloadCountBeforeMatchups).map((p) => p.text || '');
+        assert.ok(sentMatchupTexts.some((t) => t.includes('8:30 AM+') && t.includes('Set 1')));
+
+        // Reset slot status for releasecourt + modifyPollInstance checks
+        state.timeSlots[0].status = 'active';
+        state.timeSlots[0].prebookedCourts = [{ court: 'Court 2', player: 'Alice' }];
+        const relMsg = await handleReleasePollCourts(
+          mockSock,
+          '120363403838804497@g.us',
+          'Pramod',
+          '11111@s.whatsapp.net',
+          '!releasecourt 8:30am+ 1',
+          context
+        );
+        assert.ok(relMsg.includes('8:30 AM+'));
+        assert.equal(state.timeSlots[0].prebookedCourts.length, 0);
+
+        // handleModifyPollInstance preserves orLater & + on timeDisplay
+        const modMsg = await handleModifyPollInstance(
+          mockSock,
+          '120363403838804497@g.us',
+          'Pramod',
+          '11111@s.whatsapp.net',
+          'plus_poll_1',
+          { title: 'Updated Plus Poll' },
+          context
+        );
+        assert.ok(modMsg && modMsg.includes('Modified'), `Expected Modified message, got: ${modMsg}`);
+        const latestPoll = sentPayloads.filter((p) => p.poll).pop().poll;
+        assert.ok(latestPoll.values.some((v) => v.includes('8:30 AM+')));
+        assert.ok(latestPoll.values.some((v) => v.includes('7 PM+')));
+      } finally {
+        scvcc.checkCourtAvailability = origCheck;
+        scvcc.getCourtBookings = origBookings;
+        scvcc.bookCourt = origBook;
+      }
+    });
+
+    it('supports + in recurring multi-time polls', async () => {
+      const parsed = parseRecurringPollText('!recurringpoll Saturday 8:30am+(4), 7pm+(8) post at Friday 6pm');
+      assert.ok(parsed);
+      assert.equal(parsed.action, 'create');
+      assert.equal(parsed.timeSlots.length, 2);
+      assert.equal(parsed.timeSlots[0].timeWord, '8:30am');
+      assert.equal(parsed.timeSlots[0].timeDisplay, '8:30 AM+');
+      assert.equal(parsed.timeSlots[0].orLater, true);
+      assert.equal(parsed.timeSlots[0].size, 4);
+      assert.equal(parsed.timeSlots[1].timeWord, '7pm');
+      assert.equal(parsed.timeSlots[1].timeDisplay, '7 PM+');
+      assert.equal(parsed.timeSlots[1].orLater, true);
+      assert.equal(parsed.timeSlots[1].size, 8);
+
+      const recurringPolls = new Map();
+      const cardMsg = await scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363403838804497@g.us',
+        sender: 'Pramod',
+        senderJid: '11111@s.whatsapp.net',
+        params: parsed
+      });
+      assert.ok(cardMsg.includes('8:30 AM+'));
+      assert.ok(cardMsg.includes('7 PM+'));
+    });
+  });
+
+  describe('12-Slot Multi-Time Poll Option Limit', () => {
+    it('omits "No / Can\'t play" when 12 time slots are specified (with unlimited per-slot capacity)', async () => {
+      const sentPayloads = [];
+      const mockSock = {
+        sendMessage: async (jid, content) => {
+          sentPayloads.push(content);
+          return { key: { remoteJid: jid, id: 'multi_12_slots', fromMe: true }, message: {} };
+        }
+      };
+      const activePolls = new Map();
+      const messageStore = new Map();
+      const context = {
+        activePolls,
+        messageStore,
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {}
+      };
+
+      const parsed = parsePollCreationText(
+        '!poll Saturday 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm, 7pm'
+      );
+      assert.ok(parsed);
+      assert.equal(parsed.size, null);
+      assert.equal(parsed.timeSlots.length, 12);
+      assert.ok(parsed.timeSlots.every((s) => s.size === null));
+
+      const res = await createMatchPoll(
+        mockSock,
+        '120363403838804497@g.us',
+        parsed.size,
+        parsed.when,
+        parsed.dayWord,
+        parsed.timeWord,
+        'Pramod',
+        '11111@s.whatsapp.net',
+        false,
+        null,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        context,
+        { timeSlots: parsed.timeSlots, lineupGeneration: 'none' }
+      );
+
+      assert.equal(res.err, null);
+      assert.equal(res.isMultiTime, true);
+      assert.equal(res.options.length, 12);
+      assert.deepEqual(res.options, [
+        '8 AM', '9 AM', '10 AM', '11 AM', '12 PM', '1 PM',
+        '2 PM', '3 PM', '4 PM', '5 PM', '6 PM', '7 PM'
+      ]);
+      assert.ok(!res.options.includes("No / Can't play"));
+      assert.equal(sentPayloads[0].poll.values.length, 12);
+
+      const statusMsg = pollStatusText('120363403838804497@g.us', {}, context);
+      assert.ok(statusMsg.includes('Multi-Time Poll (12 time slots)'));
+      assert.ok(statusMsg.includes('0 (unlimited)'));
+      assert.ok(!statusMsg.includes("No / Can't play"));
+    });
+
+    it('keeps "No / Can\'t play" for 11 time slots and rejects >12 time slots', async () => {
+      const sentPayloads = [];
+      const mockSock = {
+        sendMessage: async (jid, content) => {
+          sentPayloads.push(content);
+          return { key: { remoteJid: jid, id: 'multi_11_slots', fromMe: true }, message: {} };
+        }
+      };
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {}
+      };
+
+      const parsed11 = parsePollCreationText(
+        '!poll Saturday 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm'
+      );
+      const res11 = await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsed11.size, parsed11.when, parsed11.dayWord, parsed11.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context, { timeSlots: parsed11.timeSlots }
+      );
+      assert.equal(res11.err, null);
+      assert.equal(res11.options.length, 12);
+      assert.equal(res11.options[11], "No / Can't play");
+      const status11 = pollStatusText('120363403838804497@g.us', {}, context);
+      assert.ok(status11.includes("No / Can't play"));
+
+      const parsed13 = parsePollCreationText(
+        '!poll Saturday 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm, 7pm, 8pm'
+      );
+      assert.equal(parsed13.timeSlots.length, 13);
+      const res13 = await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsed13.size, parsed13.when, parsed13.dayWord, parsed13.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context, { timeSlots: parsed13.timeSlots }
+      );
+      assert.ok(res13.err);
+      assert.ok(res13.err.includes('12'));
+      assert.equal(sentPayloads.length, 1);
+
+      const recurringPolls = new Map();
+      const rec12 = await scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363403838804497@g.us',
+        sender: 'Pramod',
+        senderJid: '11111@s.whatsapp.net',
+        params: parseRecurringPollText('!recurringpoll 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm, 7pm post at 6am')
+      });
+      assert.ok(rec12.includes('Scheduled'));
+      const rec13 = await scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363403838804497@g.us',
+        sender: 'Pramod',
+        senderJid: '11111@s.whatsapp.net',
+        params: parseRecurringPollText('!recurringpoll 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm, 7pm, 8pm post at 6am')
+      });
+      assert.ok(rec13.includes('12'));
     });
   });
 });

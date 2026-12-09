@@ -2,6 +2,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   parseTimeString,
+  parseMultiTimeSlots,
+  matchTimeSlotsByQuery,
   resolvePlayDateTime,
   getSanJoseNow,
   getSanJoseParts,
@@ -41,6 +43,30 @@ describe('pollTime', () => {
       assert.equal(t.minute, 30);
       assert.equal(t.formatted, '7:30pm');
       assert.equal(t.display, '7:30 PM');
+      assert.equal(t.orLater, false);
+    });
+
+    it('should parse trailing + ("or later") while keeping formatted time clean', () => {
+      const t1 = parseTimeString('8:30am+');
+      assert.equal(t1.hour, 8);
+      assert.equal(t1.minute, 30);
+      assert.equal(t1.formatted, '8:30am');
+      assert.equal(t1.display, '8:30 AM+');
+      assert.equal(t1.orLater, true);
+
+      const t2 = parseTimeString('7pm+');
+      assert.equal(t2.hour, 19);
+      assert.equal(t2.minute, 0);
+      assert.equal(t2.formatted, '7pm');
+      assert.equal(t2.display, '7 PM+');
+      assert.equal(t2.orLater, true);
+
+      const t3 = parseTimeString('19:00+');
+      assert.equal(t3.hour, 19);
+      assert.equal(t3.minute, 0);
+      assert.equal(t3.formatted, '7pm');
+      assert.equal(t3.display, '7 PM+');
+      assert.equal(t3.orLater, true);
     });
 
     it('should return null for invalid time strings', () => {
@@ -98,6 +124,31 @@ describe('pollTime', () => {
       const parts = getSanJoseParts(playAt);
       assert.equal(parts.hour, 9);
       assert.equal(parts.minute, 0);
+    });
+  });
+
+  describe('matchTimeSlotsByQuery', () => {
+    const slots = [
+      { label: 'Saturday 8:30 AM', optionLabel: '8:30 AM (4 spots)', timeWord: '8:30am', timeDisplay: '8:30 AM', orLater: false },
+      { label: 'Saturday 8:30 AM+', optionLabel: '8:30 AM+ (4 spots)', timeWord: '8:30am', timeDisplay: '8:30 AM+', orLater: true },
+      { label: 'Saturday 7 PM+', optionLabel: '7 PM+', timeWord: '7pm', timeDisplay: '7 PM+', orLater: true }
+    ];
+
+    it('prefers exact + vs non-+ match when both exist at the same clock time', () => {
+      const exactPlus = matchTimeSlotsByQuery(slots, '8:30am+');
+      assert.equal(exactPlus.length, 1);
+      assert.equal(exactPlus[0].timeDisplay, '8:30 AM+');
+
+      const exactPlain = matchTimeSlotsByQuery(slots, '8:30am');
+      assert.equal(exactPlain.length, 1);
+      assert.equal(exactPlain[0].timeDisplay, '8:30 AM');
+    });
+
+    it('matches 24h+ query and falls back cleanly when only + slot exists at that time', () => {
+      const slotsOnlyPlus = parseMultiTimeSlots('Saturday 8:30am+, 7pm+', 'Saturday', 4);
+      assert.equal(matchTimeSlotsByQuery(slotsOnlyPlus, '19:00+')[0].timeDisplay, '7 PM+');
+      assert.equal(matchTimeSlotsByQuery(slotsOnlyPlus, '8:30am')[0].timeDisplay, '8:30 AM+');
+      assert.equal(matchTimeSlotsByQuery(slotsOnlyPlus, '8:30 AM+')[0].timeDisplay, '8:30 AM+');
     });
   });
 });
