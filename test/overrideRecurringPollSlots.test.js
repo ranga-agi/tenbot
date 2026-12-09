@@ -1420,4 +1420,67 @@ describe('overrideRecurringPollSlots', () => {
     });
 });
   });
+
+  describe('unified pollStateRetentionDays across cleanupExpiredPolls and pruneExpiredAdvanceBookings', () => {
+    it('should prune expired timed polls, untimed polls, orphaned messageStore entries, and instanceSlotOverrides using pollStateRetentionDays', () => {
+      const origGetPollRetention = groupsConfig.getPollStateRetentionDays;
+      try {
+        const groupShort = 'group_short_retention@g.us';
+        const groupLong = 'group_long_retention@g.us';
+        groupsConfig.getPollStateRetentionDays = (cid) => {
+          if (cid === groupShort) return 3;
+          if (cid === groupLong) return 30;
+          return 14;
+        };
+
+        const now = new Date('2026-11-20T12:00:00Z').getTime();
+        const dayMs = 24 * 60 * 60 * 1000;
+
+        const activePolls = new Map([
+          ['p_short_timed_5d', { name: 'Short Timed 5d', status: 'expired', remoteJid: groupShort, playAt: new Date(now - 5 * dayMs).toISOString() }],
+          ['p_long_timed_20d', { name: 'Long Timed 20d', status: 'expired', remoteJid: groupLong, playAt: new Date(now - 20 * dayMs).toISOString() }],
+          ['p_short_untimed_4d', { name: 'Short Untimed 4d', status: 'expired', remoteJid: groupShort, playAt: null, createdAt: new Date(now - 4 * dayMs).toISOString() }],
+          ['p_long_untimed_20d', { name: 'Long Untimed 20d', status: 'expired', remoteJid: groupLong, playAt: null, createdAt: new Date(now - 20 * dayMs).toISOString() }]
+        ]);
+        const messageStore = new Map([
+          [`${groupShort}:orphan_5d`, { timestamp: now - 5 * dayMs, text: 'old orphan' }],
+          [`${groupShort}:orphan_1d`, { timestamp: now - 1 * dayMs, text: 'fresh orphan' }],
+          [`${groupLong}:orphan_20d`, { timestamp: now - 20 * dayMs, text: 'long orphan' }]
+        ]);
+        const recurringPolls = new Map([
+          ['rec_short', {
+            id: 'rec_short',
+            remoteJid: groupShort,
+            matchTime: '7pm',
+            instanceSlotOverrides: {
+              '2026-11-15': 8, // ~5 days ago -> >3d -> pruned
+              '2026-11-19': 8  // ~1 day ago -> <=3d -> kept
+            }
+          }],
+          ['rec_long', {
+            id: 'rec_long',
+            remoteJid: groupLong,
+            matchTime: '7pm',
+            instanceSlotOverrides: {
+              '2026-10-30': 8  // ~21 days ago -> <=30d -> kept
+            }
+          }]
+        ]);
+
+        const removed = pollCommands.cleanupExpiredPolls({ activePolls, messageStore, recurringPolls, latestPollIdByChat: new Map() }, now);
+
+        assert.deepEqual(removed.sort(), ['p_short_timed_5d', 'p_short_untimed_4d']);
+        assert.equal(activePolls.has('p_long_timed_20d'), true);
+        assert.equal(activePolls.has('p_long_untimed_20d'), true);
+        assert.equal(messageStore.has(`${groupShort}:orphan_5d`), false);
+        assert.equal(messageStore.has(`${groupShort}:orphan_1d`), true);
+        assert.equal(messageStore.has(`${groupLong}:orphan_20d`), true);
+        assert.equal(recurringPolls.get('rec_short').instanceSlotOverrides['2026-11-15'], undefined);
+        assert.equal(recurringPolls.get('rec_short').instanceSlotOverrides['2026-11-19'], 8);
+        assert.equal(recurringPolls.get('rec_long').instanceSlotOverrides['2026-10-30'], 8);
+      } finally {
+        groupsConfig.getPollStateRetentionDays = origGetPollRetention;
+      }
+    });
+  });
 });

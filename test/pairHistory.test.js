@@ -9,22 +9,37 @@ const {
   load,
   save,
   pairKey,
-  HISTORY_FILE,
-  FRESHNESS_WINDOW_DAYS
+  HISTORY_FILE
 } = require('../lib/pairHistory');
+const {
+  LEADERBOARD_NOTIFICATIONS_FILE,
+  markLeaderboardMonthPublished
+} = require('../lib/stats');
+const groupsConfig = require('../lib/groupsConfig');
 
 describe('pairHistory', () => {
   let originalHistory = null;
+  let originalNotifications = null;
+  let notificationsExisted = false;
 
   before(() => {
     if (fs.existsSync(HISTORY_FILE)) {
       originalHistory = fs.readFileSync(HISTORY_FILE, 'utf-8');
+    }
+    notificationsExisted = fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE);
+    if (notificationsExisted) {
+      originalNotifications = fs.readFileSync(LEADERBOARD_NOTIFICATIONS_FILE, 'utf-8');
     }
   });
 
   after(() => {
     if (originalHistory !== null) {
       fs.writeFileSync(HISTORY_FILE, originalHistory);
+    }
+    if (notificationsExisted) {
+      fs.writeFileSync(LEADERBOARD_NOTIFICATIONS_FILE, originalNotifications);
+    } else if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+      fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
     }
   });
 
@@ -185,29 +200,56 @@ describe('pairHistory', () => {
       assert.deepEqual(cleaned[0].opponents, [['Alice', 'Charlie']]);
     });
 
-    it('should prune draws older than FRESHNESS_WINDOW_DAYS', () => {
-      const now = Date.now();
-      const oldTime = now - (FRESHNESS_WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000;
-      const recentTime = now - 2 * 24 * 60 * 60 * 1000;
+    it('should match scores retention policy across calendar months and leaderboard publishing (0, 1, 2)', () => {
+      const chatId = 'test_pair_retention@g.us';
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+        fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+      }
 
-      const draws = [
-        {
-          pollId: 'poll_old',
-          at: new Date(oldTime).toISOString(),
-          partners: [['Alice', 'Bob']],
-          opponents: []
-        },
-        {
-          pollId: 'poll_recent',
-          at: new Date(recentTime).toISOString(),
-          partners: [['Alice', 'Bob']],
-          opponents: []
-        }
-      ];
+      try {
+        const draws = [
+          { pollId: 'p_oct', chatId, at: '2026-10-15T18:00:00Z', partners: [['Alice', 'Bob']], opponents: [] },
+          { pollId: 'p_nov', chatId, at: '2026-11-05T18:00:00Z', partners: [['Alice', 'Bob']], opponents: [] },
+          { pollId: 'p_dec', chatId, at: '2026-12-05T18:00:00Z', partners: [['Alice', 'Bob']], opponents: [] }
+        ];
 
-      const cleaned = prune(draws, now);
-      assert.equal(cleaned.length, 1);
-      assert.equal(cleaned[0].pollId, 'poll_recent');
+        // Default (1 month): Nov 5 (more than 21 days old!) + Dec 5 kept on Dec 10 BEFORE Nov leaderboard posts
+        groupsConfig.getScoresRetentionMonths = () => 1;
+        const dec10 = new Date('2026-12-10T18:00:00Z').getTime();
+        let cleaned = prune(draws, dec10, chatId);
+        assert.deepEqual(cleaned.map((d) => d.pollId), ['p_nov', 'p_dec']);
+
+        // Once Nov leaderboard posts: Nov draw is removed under retention=1, Dec stays
+        markLeaderboardMonthPublished(chatId, '2026-11');
+        cleaned = prune(draws, dec10, chatId);
+        assert.deepEqual(cleaned.map((d) => d.pollId), ['p_dec']);
+
+        // With retention=2: Nov stays even after Nov leaderboard posts; once Dec ends & Dec leaderboard posts in Jan 2027, Nov is pruned
+        groupsConfig.getScoresRetentionMonths = () => 2;
+        cleaned = prune(draws, dec10, chatId);
+        assert.deepEqual(cleaned.map((d) => d.pollId), ['p_nov', 'p_dec']);
+
+        const jan02 = new Date('2027-01-02T18:00:00Z').getTime();
+        cleaned = prune(draws, jan02, chatId);
+        assert.deepEqual(cleaned.map((d) => d.pollId), ['p_nov', 'p_dec']);
+
+        markLeaderboardMonthPublished(chatId, '2026-12');
+        cleaned = prune(draws, jan02, chatId);
+        assert.deepEqual(cleaned.map((d) => d.pollId), ['p_dec']);
+
+        // With retention=0: no draws are kept
+        groupsConfig.getScoresRetentionMonths = () => 0;
+        assert.deepEqual(prune(draws, jan02, chatId), []);
+
+        save({ draws: [] });
+        const count = recordDraw('poll_zero', {
+          sets: [{ courts: [{ teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+        }, jan02, chatId);
+        assert.equal(count, 0);
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+      }
     });
   });
 

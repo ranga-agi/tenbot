@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const pollStore = require('../lib/pollStore');
 const { DATA_DIR } = require('../lib/paths');
+const groupsConfig = require('../lib/groupsConfig');
 
 describe('pollStore subfolder & multi-file architecture', () => {
   const testChatId = 'test_group_999@g.us';
@@ -166,6 +167,28 @@ describe('pollStore subfolder & multi-file architecture', () => {
     const loaded = pollStore.loadGroup(testChatId);
     assert.equal(loaded.messageStore.has(`${testChatId}:msg_expired`), false);
     assert.equal(loaded.messageStore.has(`${testChatId}:msg_recent`), true);
+  });
+
+  it('should respect configured pollStateRetentionDays for messages.jsonl on load and save', () => {
+    const origGetPollRetention = groupsConfig.getPollStateRetentionDays;
+    try {
+      groupsConfig.getPollStateRetentionDays = (cid) => (cid === testChatId ? 5 : 14);
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+
+      const messageStore = new Map([
+        [`${testChatId}:msg_7d`, { timestamp: Math.floor((now - 7 * dayMs) / 1000), text: '7 days old' }],
+        [`${testChatId}:msg_3d`, { timestamp: Math.floor((now - 3 * dayMs) / 1000), text: '3 days old' }]
+      ]);
+
+      pollStore.save({ messageStore, activePolls: new Map(), latestPollIdByChat: new Map(), recurringPolls: new Map() }, testChatId);
+
+      const reloaded = pollStore.loadGroup(testChatId);
+      assert.equal(reloaded.messageStore.has(`${testChatId}:msg_7d`), false, '7-day message should be pruned under 5-day retention');
+      assert.equal(reloaded.messageStore.has(`${testChatId}:msg_3d`), true, '3-day message should be kept under 5-day retention');
+    } finally {
+      groupsConfig.getPollStateRetentionDays = origGetPollRetention;
+    }
   });
 
   it('should automatically delete individual poll file when poll is removed from activePolls', () => {

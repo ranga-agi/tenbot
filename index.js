@@ -66,6 +66,7 @@ const pino = require('pino');
 
 const stats = require('./lib/stats');
 const ratings = require('./lib/ratings');
+const pairHistory = require('./lib/pairHistory');
 const pollStore = require('./lib/pollStore');
 const namesStore = require('./lib/names');
 const messageHistory = require('./lib/messageHistory');
@@ -1045,14 +1046,22 @@ if (require.main === module) {
     }
     messageHistory.pruneAllExpiredMessages();
     stats.pruneExpiredMatches();
+    pairHistory.pruneExpiredDraws();
   }, 24 * 60 * 60 * 1000);
 
   // Check every 15 minutes at the start of a month (once outside quiet hours) to publish prior month leaderboard
   setInterval(() => {
     if (isSocketReady()) {
-      playerCommands.publishMonthlyLeaderboards(botSock).catch((err) => {
-        console.error('[leaderboard] Error in monthly leaderboard publish sweep:', err.message);
-      });
+      playerCommands.publishMonthlyLeaderboards(botSock)
+        .then((results) => {
+          if (Array.isArray(results) && results.length > 0) {
+            stats.pruneExpiredMatches();
+            pairHistory.pruneExpiredDraws();
+          }
+        })
+        .catch((err) => {
+          console.error('[leaderboard] Error in monthly leaderboard publish sweep:', err.message);
+        });
     }
   }, 15 * 60 * 1000);
 

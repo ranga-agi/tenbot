@@ -42,6 +42,15 @@ const {
   getDefaultBookingDuration,
   addGroup,
   removeGroup,
+  getChatHistoryRetentionDays,
+  parseChatHistoryRetentionDays,
+  formatChatHistoryRetentionLabel,
+  getPollStateRetentionDays,
+  parsePollStateRetentionDays,
+  formatPollStateRetentionLabel,
+  getScoresRetentionMonths,
+  parseScoresRetentionMonths,
+  formatScoresRetentionLabel,
   getSuperAdminLids
 } = require('../lib/groupsConfig');
 const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
@@ -753,6 +762,73 @@ describe('groupsConfig', () => {
         assert.equal(isTennisRecordEnabled(groupA), false);
         assert.equal(isTennisRecordEnabled(groupB), false);
         assert.match(formatAllGroupsConfig(), /• TennisRecord Enabled: No/);
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('configurable data retention settings (chatHistoryRetentionDays, pollStateRetentionDays, scoresRetentionMonths)', () => {
+    it('defaults to 14d / 14d / 1m, supports parsing/validation, defaults inheritance, updateGroupConfig reset, and formatting', () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000088881@g.us';
+        const groupB = '120363000000088882@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis' },
+          groups: {}
+        });
+
+        assert.equal(getChatHistoryRetentionDays(null), 14);
+        assert.equal(getPollStateRetentionDays(null), 14);
+        assert.equal(getScoresRetentionMonths(null), 1);
+        assert.equal(parseChatHistoryRetentionDays('2w'), 14);
+        assert.equal(parsePollStateRetentionDays('21d'), 21);
+        assert.equal(parseScoresRetentionMonths('2m'), 2);
+        assert.equal(parseScoresRetentionMonths(0), 0);
+        assert.equal(formatChatHistoryRetentionLabel(14), '14 days');
+        assert.equal(formatPollStateRetentionLabel(1), '1 day');
+        assert.equal(formatScoresRetentionLabel(0), '0 months (No scores kept)');
+        assert.equal(formatScoresRetentionLabel(1), '1 month');
+        assert.equal(formatScoresRetentionLabel(2), '2 months');
+
+        addGroup(groupA, {
+          name: 'Retention Group A',
+          chatHistoryRetentionDays: '30d',
+          pollStateRetentionDays: '3w',
+          scoresRetentionMonths: 2
+        });
+        addGroup(groupB, { name: 'Retention Group B' });
+
+        assert.equal(getChatHistoryRetentionDays(groupA), 30);
+        assert.equal(getPollStateRetentionDays(groupA), 21);
+        assert.equal(getScoresRetentionMonths(groupA), 2);
+        assert.equal(getChatHistoryRetentionDays(groupB), 14);
+        assert.equal(getPollStateRetentionDays(groupB), 14);
+        assert.equal(getScoresRetentionMonths(groupB), 1);
+
+        const fmtA = formatGroupConfig(groupA);
+        assert.match(fmtA, /\*Chat History Retention:\* 30 days/);
+        assert.match(fmtA, /\*Poll State Retention:\* 21 days/);
+        assert.match(fmtA, /\*Scores Retention:\* 2 months/);
+
+        assert.throws(() => updateGroupConfig(groupA, { chatHistoryRetentionDays: 0 }), /Invalid chat history retention/i);
+        assert.throws(() => updateGroupConfig(groupA, { pollStateRetentionDays: 5000 }), /Invalid poll state retention/i);
+        assert.throws(() => updateGroupConfig(groupA, { scoresRetentionMonths: -1 }), /Invalid scores retention/i);
+
+        updateGroupConfig(groupA, { scoresRetentionMonths: 0 });
+        assert.equal(getScoresRetentionMonths(groupA), 0);
+        assert.match(formatGroupConfig(groupA), /\*Scores Retention:\* 0 months \(No scores kept\)/);
+
+        updateGroupConfig(groupA, { chatHistoryRetentionDays: 'default', pollStateRetentionDays: 'default', scoresRetentionMonths: 'default' });
+        const raw = loadRawConfig();
+        assert.equal(raw.groups[groupA].chatHistoryRetentionDays, undefined);
+        assert.equal(raw.groups[groupA].pollStateRetentionDays, undefined);
+        assert.equal(raw.groups[groupA].scoresRetentionMonths, undefined);
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
         else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);

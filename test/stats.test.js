@@ -459,6 +459,87 @@ describe('stats', () => {
       }
     });
 
+    it('should respect configurable scoresRetentionMonths (0, 1, 2) with calendar-month leaderboard publishing', () => {
+      const GROUP_ID = '120363403838804499@g.us';
+      const groupScoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      const makeMatch = (id, isoDate) => ({
+        id,
+        winner: 'Alice',
+        loser: 'Bob',
+        winners: ['Alice'],
+        losers: ['Bob'],
+        score: '6-4',
+        sets: [[6, 4]],
+        format: 'vs',
+        chatId: GROUP_ID,
+        date: isoDate
+      });
+
+      try {
+        // Scenario 1: scoresRetentionMonths = 2
+        groupsConfig.getScoresRetentionMonths = () => 2;
+        if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+        resetStatsStore({
+          matches: [
+            makeMatch('m_oct15', '2026-10-15T18:00:00Z'),
+            makeMatch('m_nov10', '2026-11-10T18:00:00Z'),
+            makeMatch('m_dec05', '2026-12-05T18:00:00Z'),
+            makeMatch('m_jan02', '2027-01-02T18:00:00Z')
+          ]
+        });
+
+        // On Dec 10, 2026 after Nov 2026 leaderboard is published:
+        // retention=2 keeps current (Dec) AND previous (Nov), while deleting Oct (2 months back boundary once Nov posts)
+        markLeaderboardMonthPublished(GROUP_ID, '2026-11');
+        const dec10 = new Date('2026-12-10T18:00:00Z').getTime();
+        pruneExpiredMatches(null, dec10, GROUP_ID);
+        let savedIds = JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id);
+        assert.ok(savedIds.includes('m_dec05'), 'Current month kept');
+        assert.ok(savedIds.includes('m_nov10'), 'Previous month kept even after Nov leaderboard published when retention=2');
+        assert.ok(!savedIds.includes('m_oct15'), '2-month-old Oct match deleted once Nov leaderboard posted');
+
+        // Once Dec finishes and Jan 2027 begins BEFORE Dec leaderboard is posted: Nov (2 months back) stays until Dec leaderboard posts
+        const jan02Quiet = new Date('2027-01-02T10:00:00Z').getTime();
+        pruneExpiredMatches(null, jan02Quiet, GROUP_ID);
+        savedIds = JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id);
+        assert.deepEqual(savedIds, ['m_nov10', 'm_dec05', 'm_jan02']);
+
+        // Once Dec 2026 leaderboard is posted in Jan 2027: Nov scores are deleted, Dec + Jan stay
+        markLeaderboardMonthPublished(GROUP_ID, '2026-12');
+        const jan02Morning = new Date('2027-01-02T17:00:00Z').getTime();
+        pruneExpiredMatches(null, jan02Morning, GROUP_ID);
+        savedIds = JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id);
+        assert.deepEqual(savedIds, ['m_dec05', 'm_jan02']);
+
+        // Scenario 2: scoresRetentionMonths = 0 keeps no scores and recordMatch does not retain new scores
+        groupsConfig.getScoresRetentionMonths = () => 0;
+        const prunedZero = pruneExpiredMatches(null, jan02Morning, GROUP_ID);
+        assert.equal(prunedZero, 2, 'Should prune all stored scores when retention is 0');
+        assert.deepEqual(JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')), []);
+
+        const recorded = recordMatch('Alice', 'Bob', '6-4', {
+          winners: ['Alice'],
+          losers: ['Bob'],
+          sets: [[6, 4]],
+          chatId: GROUP_ID,
+          date: '2027-01-02T18:00:00Z'
+        });
+        assert.deepEqual(recorded, []);
+        assert.deepEqual(JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')), []);
+
+        // Scenario 3: scoresRetentionMonths = 1 removes Dec immediately when Dec leaderboard was already published
+        groupsConfig.getScoresRetentionMonths = () => 1;
+        resetStatsStore({ matches: [makeMatch('m_dec05', '2026-12-05T18:00:00Z'), makeMatch('m_jan02', '2027-01-02T18:00:00Z')] });
+        pruneExpiredMatches(null, jan02Morning, GROUP_ID);
+        assert.deepEqual(JSON.parse(fs.readFileSync(groupScoreFile, 'utf-8')).map((m) => m.id), ['m_jan02']);
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+        if (fs.existsSync(groupScoreFile)) fs.unlinkSync(groupScoreFile);
+        resetStatsStore();
+      }
+    });
+
     it('should still support explicit numeric maxAgeMs override when passed to pruneExpiredMatches', () => {
       const now = Date.now();
       const dayMs = 24 * 60 * 60 * 1000;

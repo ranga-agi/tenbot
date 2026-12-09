@@ -12,6 +12,9 @@
     ],
     "maxInitialPolls": 2,
     "playDuration": 90,
+    "chatHistoryRetentionDays": 14,
+    "pollStateRetentionDays": 14,
+    "scoresRetentionMonths": 1,
     "bookingCourtPreference": [
       2,
       3,

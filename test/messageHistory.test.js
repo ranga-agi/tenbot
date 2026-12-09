@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const messageHistory = require('../lib/messageHistory');
+const groupsConfig = require('../lib/groupsConfig');
 
 describe('messageHistory per-group JSONL storage architecture', () => {
   const chat1 = 'test_history_group_1@g.us';
@@ -122,5 +123,34 @@ describe('messageHistory per-group JSONL storage architecture', () => {
     const formatted = messageHistory.formatRecentMessagesForContext(chat1);
     assert.match(formatted, /Alice: Anyone up for tennis tomorrow\?/);
     assert.match(formatted, /Bob: I am in!/);
+  });
+
+  it('should respect per-group chatHistoryRetentionDays when reading and pruning messages', () => {
+    const origGetRetention = groupsConfig.getChatHistoryRetentionDays;
+    try {
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+
+      // Default (14d) would discard a 20-day-old message, but group1 sets 30d and group2 sets 3d
+      messageHistory.recordMessage(chat1, 'Alice', '20d old msg', now - 20 * dayMs);
+      messageHistory.recordMessage(chat1, 'Bob', '35d old msg', now - 35 * dayMs);
+      messageHistory.recordMessage(chat2, 'Alice', '5d old msg', now - 5 * dayMs);
+      messageHistory.recordMessage(chat2, 'Bob', '1d old msg', now - 1 * dayMs);
+
+      groupsConfig.getChatHistoryRetentionDays = (cid) => (cid === chat1 ? 30 : (cid === chat2 ? 3 : 14));
+
+      const recent1 = messageHistory.getRecentMessages(chat1);
+      assert.deepEqual(recent1.map((m) => m.text), ['20d old msg']);
+
+      const recent2 = messageHistory.getRecentMessages(chat2);
+      assert.deepEqual(recent2.map((m) => m.text), ['1d old msg']);
+
+      const pruned = messageHistory.pruneAllExpiredMessages();
+      assert.ok(pruned >= 2);
+      assert.equal(messageHistory.parseJsonLines(fs.readFileSync(messageHistory.getChatFilePath(chat1), 'utf8')).length, 1);
+      assert.equal(messageHistory.parseJsonLines(fs.readFileSync(messageHistory.getChatFilePath(chat2), 'utf8')).length, 1);
+    } finally {
+      groupsConfig.getChatHistoryRetentionDays = origGetRetention;
+    }
   });
 });
