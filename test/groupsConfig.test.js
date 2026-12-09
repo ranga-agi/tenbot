@@ -18,6 +18,7 @@ const {
   getGroupConfig,
   getCourtConfigName,
   isCourtBookingEnabled,
+  isTennisRecordEnabled,
   getWeatherLocation,
   getWeatherLocationLabel,
   updateGroupConfig,
@@ -699,6 +700,63 @@ describe('groupsConfig', () => {
         if (origCourtsExists) fs.writeFileSync(COURTS_FILE, origCourtsContent, 'utf-8');
         else if (fs.existsSync(COURTS_FILE)) fs.unlinkSync(COURTS_FILE);
         courtsConfig.reloadConfig();
+      }
+    });
+  });
+
+  describe('tennisRecordEnabled per-group configuration', () => {
+    it('defaults to true, supports defaults.tennisRecordEnabled, addGroup, updateGroupConfig, and formatGroupConfig', () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000077771@g.us';
+        const groupB = '120363000000077772@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(getGroupConfig().tennisRecordEnabled, true);
+        assert.equal(isTennisRecordEnabled(null), true);
+
+        const addedA = addGroup(groupA, {
+          name: 'Pickleball Social',
+          sport: 'pickleball',
+          tennisRecordEnabled: 'false'
+        });
+        assert.equal(addedA.tennisRecordEnabled, false);
+        assert.equal(isTennisRecordEnabled(groupA), false);
+        assert.equal(getGroupConfig(groupA).tennisRecordEnabled, false);
+
+        const addedB = addGroup(groupB, {
+          name: 'Tennis Competitive',
+          sport: 'tennis'
+        });
+        assert.equal(addedB.tennisRecordEnabled, undefined);
+        assert.equal(isTennisRecordEnabled(groupB), true);
+
+        assert.match(formatGroupConfig(groupA), /\*TennisRecord Enabled:\* No/);
+        assert.match(formatGroupConfig(groupB), /\*TennisRecord Enabled:\* Yes/);
+        assert.match(formatAllGroupsConfig(), /• TennisRecord Enabled: Yes/);
+
+        updateGroupConfig(groupA, { tennisRecordEnabled: 'true' });
+        assert.equal(isTennisRecordEnabled(groupA), true);
+
+        // Resetting groupA to 'default' clears explicit override and inherits defaults.tennisRecordEnabled
+        updateGroupConfig(groupA, { tennisRecordEnabled: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].tennisRecordEnabled, undefined);
+
+        const cfg = loadRawConfig();
+        cfg.defaults.tennisRecordEnabled = false;
+        saveRawConfig(cfg);
+        assert.equal(isTennisRecordEnabled(groupA), false);
+        assert.equal(isTennisRecordEnabled(groupB), false);
+        assert.match(formatAllGroupsConfig(), /• TennisRecord Enabled: No/);
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
       }
     });
   });

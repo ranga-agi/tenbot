@@ -660,5 +660,173 @@ describe('ratings', () => {
         fs.writeFileSync(ratings.RATINGS_FILE, origFile, "utf8");
       }
     });
+
+    it("respects per-group tennisRecordEnabled setting across ensureRated, syncRatingsWithNames, refreshPeriodicRatings, updateRatingFromFullName, resetRating, and player commands", async () => {
+      const fs = require("node:fs");
+      const { GROUPS_FILE } = require("../lib/paths");
+      const groupsConfig = require("../lib/groupsConfig");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const tennisRecord = require("../lib/tennisRecord");
+      const { handlePlayerCommand } = require("../lib/commands/player");
+
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+
+      const disabledGroupJid = "120363000000091111@g.us";
+      const enabledGroupJid = "120363000000092222@g.us";
+      const onlyDisabledLid = "91111000000001@lid";
+      const bothGroupsLid = "92222000000002@lid";
+      const unratedDisabledLid = "93333000000003@lid";
+
+      const fetchedNames = [];
+      tennisRecord.config.isEnabled = () => true;
+      tennisRecord.fetchTennisRecordRating = async (name) => {
+        fetchedNames.push(name);
+        return {
+          success: true,
+          tennisRecord: true,
+          rating: 4.0,
+          profileUrl: `https://example.com/${encodeURIComponent(name)}`,
+          location: "San Jose, CA"
+        };
+      };
+
+      try {
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true },
+          groups: {
+            [disabledGroupJid]: { name: "Pickleball Group", sport: "pickleball", tennisRecordEnabled: false },
+            [enabledGroupJid]: { name: "Tennis Group", sport: "tennis", tennisRecordEnabled: true }
+          }
+        });
+
+        namesStore.save({
+          [onlyDisabledLid]: {
+            name: "Disabled Only Player",
+            fullName: "Disabled Only Player",
+            groups: { [disabledGroupJid]: {} }
+          },
+          [bothGroupsLid]: {
+            name: "Shared Player",
+            fullName: "Shared Player",
+            groups: { [disabledGroupJid]: {}, [enabledGroupJid]: {} }
+          },
+          [unratedDisabledLid]: {
+            name: "Vote Disabled Player",
+            fullName: "Vote Disabled Player",
+            groups: { [disabledGroupJid]: {} }
+          }
+        });
+
+        const data = ratings.load();
+        delete data.players[onlyDisabledLid];
+        delete data.players[bothGroupsLid];
+        delete data.players[unratedDisabledLid];
+
+        // 1. ensureRated with disabled chatId skips lookup and does NOT pollute ratings.json
+        const countDisabled = await ratings.ensureRated(
+          [{ name: "Vote Disabled Player", lid: unratedDisabledLid }],
+          { chatId: disabledGroupJid }
+        );
+        assert.equal(countDisabled, 0);
+        assert.equal(fetchedNames.includes("Vote Disabled Player"), false);
+        assert.equal(data.players[unratedDisabledLid], undefined);
+
+        // 2. syncRatingsWithNames skips disabled-only player, fetches player in enabled group
+        await ratings.syncRatingsWithNames();
+        assert.equal(fetchedNames.includes("Disabled Only Player"), false);
+        assert.equal(fetchedNames.includes("Shared Player"), true);
+        assert.equal(data.players[onlyDisabledLid], undefined);
+        assert.equal(data.players[bothGroupsLid]?.rating, 4.0);
+
+        // 3. refreshPeriodicRatings skips disabled-only player (even if they had a manual rating), refreshes shared player
+        fetchedNames.length = 0;
+        data.players[onlyDisabledLid] = {
+          rating: 3.5,
+          locallyModified: false,
+          tennisRecord: true,
+          tennisRecordUrl: "https://example.com/disabled-only",
+          lastRefreshedAt: "2020-01-01T00:00:00.000Z"
+        };
+        data.players[bothGroupsLid].lastRefreshedAt = "2020-01-01T00:00:00.000Z";
+
+        await ratings.refreshPeriodicRatings({ force: true, delayMs: 0 });
+        assert.equal(fetchedNames.includes("Disabled Only Player"), false);
+        assert.equal(fetchedNames.includes("Shared Player"), true);
+
+        const groupSpecificRefresh = await ratings.refreshPeriodicRatings({
+          force: true,
+          delayMs: 0,
+          chatId: disabledGroupJid
+        });
+        assert.deepEqual(groupSpecificRefresh, { checkedCount: 0, updatedCount: 0 });
+
+        // 4. updateRatingFromFullName & resetRating skip TennisRecord fetch when chatId is disabled
+        fetchedNames.length = 0;
+        const fullRes = await ratings.updateRatingFromFullName(bothGroupsLid, "Shared Player Updated", {
+          chatId: disabledGroupJid
+        });
+        assert.equal(fullRes.skipped, true);
+        assert.equal(fetchedNames.length, 0);
+
+        const resetRes = await ratings.resetRating(onlyDisabledLid, { chatId: disabledGroupJid });
+        assert.equal(resetRes.disabledByGroup, true);
+        assert.equal(resetRes.rating, ratings.INITIAL_RATING);
+        assert.equal(fetchedNames.length, 0);
+
+        // 5. Player commands (!refreshratings, !fullname) in disabled group skip TennisRecord fetches cleanly
+        const mockSock = {
+          groupMetadata: async () => ({
+            id: disabledGroupJid,
+            participants: [{ id: "14085551234@s.whatsapp.net", lid: onlyDisabledLid, admin: "admin" }]
+          })
+        };
+        const refreshCmdOut = await handlePlayerCommand(
+          mockSock,
+          "!refreshratings",
+          disabledGroupJid,
+          "Disabled Only Player",
+          onlyDisabledLid
+        );
+        assert.match(refreshCmdOut, /TennisRecord rating fetches are disabled for this group/i);
+
+        const fullCmdOut = await handlePlayerCommand(
+          mockSock,
+          "!fullname New Full Name",
+          disabledGroupJid,
+          "Disabled Only Player",
+          onlyDisabledLid
+        );
+        assert.match(fullCmdOut, /TennisRecord lookup skipped — disabled for this group/i);
+        assert.equal(fetchedNames.length, 0);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+
+        for (const cg of [disabledGroupJid, enabledGroupJid]) {
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        const reloadedRatings = ratings.loadFromDisk();
+        ratings.load().players = reloadedRatings.players;
+
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
   });
 });
