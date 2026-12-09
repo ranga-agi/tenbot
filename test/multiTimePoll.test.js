@@ -82,7 +82,7 @@ describe('Multi-Time Poll Feature', () => {
       assert.ok(Array.isArray(p1.timeSlots));
       assert.equal(p1.timeSlots.length, 3);
       assert.equal(p1.multiVote, true);
-      assert.equal(p1.multiSessionMode, 'single_session');
+      assert.equal(p1.multiSessionMode, 'independent');
 
       const p2 = parsePollCreationText('!poll 4 Saturday 8am, 9:30am --single-vote --single-session');
       assert.ok(p2);
@@ -176,7 +176,7 @@ describe('Multi-Time Poll Feature', () => {
       assert.equal(state.type, 'multi_time');
       assert.equal(state.creator, null);
       assert.equal(state.multiVote, true);
-      assert.equal(state.multiSessionMode, 'single_session');
+      assert.equal(state.multiSessionMode, 'independent');
       assert.equal(state.timeSlots.length, 3);
       assert.equal(state.timeSlots[0].slotLimit, 4);
       assert.equal(state.timeSlots[1].slotLimit, 8);
@@ -416,7 +416,7 @@ describe('Multi-Time Poll Feature', () => {
   });
 
   describe('resolveMultiTimePollRoster & session modes', () => {
-    it('supports single_session mode (default) and independent mode deduplication', () => {
+    it('supports independent mode (default) and single_session mode deduplication', () => {
       namesStore.setName('p1@s.whatsapp.net', 'Alice');
       namesStore.setName('p2@s.whatsapp.net', 'Bob');
       namesStore.setName('p3@s.whatsapp.net', 'Charlie');
@@ -457,7 +457,7 @@ describe('Multi-Time Poll Feature', () => {
         }
       ];
 
-      // 1. Default (single_session) mode: Since 8:00am is filled with Alice, Bob, Charlie, Dave, Alice & Bob are deduplicated from 9:30am, leaving Eve in 9:30am!
+      // 1. Default (independent) mode: Alice & Bob are in BOTH 8:00am and 9:30am; Eve is excess (5th) in 8:00am and active in 9:30am
       const pollDefault = {
         type: 'multi_time',
         timeSlots: baseSlots(),
@@ -465,8 +465,10 @@ describe('Multi-Time Poll Feature', () => {
       };
       const rDefault = resolveMultiTimePollRoster(pollDefault, aggregated);
       assert.deepEqual(rDefault[0].players, ['Alice', 'Bob', 'Charlie', 'Dave']);
-      assert.deepEqual(rDefault[1].players, ['Eve']);
-      assert.deepEqual(rDefault[1].skippedForOtherSession, ['Alice', 'Bob']);
+      assert.deepEqual(rDefault[0].excessPlayers, ['Eve']);
+      assert.equal(rDefault[0].isAllFilled, true);
+      assert.deepEqual(rDefault[1].players, ['Alice', 'Bob', 'Eve']);
+      assert.deepEqual(rDefault[1].skippedForOtherSession, []);
 
       // 2. Explicit single-session mode: same deduplication
       const pollSingleSession = {
@@ -770,7 +772,13 @@ describe('Multi-Time Poll Feature', () => {
 
       const p5 = parseRecurringPollText('!recurringpoll 4 8am, 9:30am, 4pm on weekends');
       assert.equal(p5.postTime, null);
+      assert.equal(p5.multiSessionMode, 'independent');
       assert.equal(p5.timeSlots.length, 3);
+
+      const pMod = parseRecurringPollText('!modifyrecurringpoll rec_1 8am, 9:30am');
+      assert.equal(pMod.action, 'modify');
+      assert.equal(pMod.updates.multiVote, undefined);
+      assert.equal(pMod.updates.multiSessionMode, undefined);
     });
 
     it('formats relative today/tomorrow multi-day recurring slots using actual weekday names (e.g. Wed, Thu / Sat, Sun)', async () => {
