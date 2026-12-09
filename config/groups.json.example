@@ -16,6 +16,7 @@
     "chatHistoryRetentionDays": 14,
     "pollStateRetentionDays": 14,
     "scoresRetentionMonths": 1,
+    "maxLlmCallsPerDay": null,
     "bookingCourtPreference": [
       2,
       3,

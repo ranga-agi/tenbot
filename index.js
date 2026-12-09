@@ -77,6 +77,7 @@ const courtsConfig = require('./lib/courtsConfig');
 const playerActivity = require('./lib/playerActivity');
 const groupSync = require('./lib/groupSync');
 const anthropic = require('./lib/anthropic');
+const llmRateLimit = require('./lib/llmRateLimit');
 const pollTime = require('./lib/pollTime');
 const weather = require('./lib/weather');
 const { parseLineup } = require('./lib/lineupParser');
@@ -377,11 +378,57 @@ function buildContextBlurb(chatId) {
 }
 
 /**
+ * Resolves which group (or DM) JID should be charged and checked for daily LLM call limits.
+ */
+async function resolveLlmQuotaGroupId(sock, chatId, senderJid, promptText, context = {}) {
+  if (chatId && chatId.endsWith('@g.us')) {
+    return chatId;
+  }
+  if (promptText && typeof groupCommands.extractGroupFlag === 'function') {
+    const extracted = groupCommands.extractGroupFlag(promptText);
+    if (extracted?.groupQuery) {
+      const byConfig = typeof groupsConfig.getGroupJid === 'function'
+        ? groupsConfig.getGroupJid(extracted.groupQuery)
+        : null;
+      if (byConfig) return byConfig;
+      if (typeof groupCommands.resolveAllowedGroup === 'function') {
+        try {
+          const resolved = await groupCommands.resolveAllowedGroup(sock, extracted.groupQuery);
+          if (resolved?.id) return resolved.id;
+        } catch (_) {}
+      }
+    }
+  }
+  const isSuper = Boolean(senderJid && typeof groupsConfig.isSuperAdmin === 'function' && groupsConfig.isSuperAdmin(senderJid));
+  if (!isSuper) {
+    if (senderJid && typeof groupCommands.getTargetGroupJid === 'function') {
+      try {
+        const targetJid = await groupCommands.getTargetGroupJid(sock, senderJid);
+        if (targetJid) return targetJid;
+      } catch (_) {}
+    }
+    if (context?.targetGroupJid) {
+      return context.targetGroupJid;
+    }
+  }
+  return chatId;
+}
+
+/**
  * Calls Claude with tools, chat history, and live context using prompt caching.
  */
 async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
   const quotedOnlyIfKnown = Boolean(options?.quotedOnlyIfKnown);
   const context = options?.context || getPollContext();
+  const senderJid = msg?.key?.participant || msg?.key?.remoteJid || null;
+  const quotaGroupId = await resolveLlmQuotaGroupId(sock, chatId, senderJid, promptText, context);
+  const admission = llmRateLimit.tryConsumeLlmCall(quotaGroupId);
+  if (!admission.consumed) {
+    console.log(`[llm-limit] Blocked Claude call for ${quotaGroupId} (${admission.count}/${admission.limit} used on ${admission.dateKey})`);
+    if (quotedOnlyIfKnown) return null;
+    return llmRateLimit.formatLimitExceededMessage(quotaGroupId);
+  }
+
   const msgStore = context.messageStore || messageStore;
   const mePn = jidNormalizedUser(sock?.user?.id || sock?.authState?.creds?.me?.id || '');
   const meLid = jidNormalizedUser(sock?.user?.lid || sock?.authState?.creds?.me?.lid || '');
@@ -423,16 +470,23 @@ async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
     });
   }
 
-  const makeApiCall = async (msgs, toolsToUse = CACHED_CLAUDE_TOOLS) => {
-    return await anthropic.callAnthropicMessages({
+  const makeApiCall = async (msgs, toolsToUse = CACHED_CLAUDE_TOOLS, { countCall = true } = {}) => {
+    if (countCall) {
+      llmRateLimit.recordLlmCall(quotaGroupId);
+    }
+    const res = await anthropic.callAnthropicMessages({
       messages: msgs,
       system: systemBlocks,
       tools: toolsToUse,
       maxTokens: 1000
     });
+    if (res?.usage) {
+      llmRateLimit.recordTokenUsage(quotaGroupId, res.usage);
+    }
+    return res;
   };
 
-  let data = await makeApiCall(messages);
+  let data = await makeApiCall(messages, CACHED_CLAUDE_TOOLS, { countCall: false });
   let currentMessages = [...messages];
   const MAX_TOOL_ROUNDS = 5;
   let rounds = 0;
@@ -457,6 +511,11 @@ async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
       { role: 'assistant', content: data.content },
       { role: 'user', content: toolResults }
     ];
+
+    if (!llmRateLimit.canMakeLlmCall(quotaGroupId)) {
+      console.log(`[llm-limit] Stopping further tool rounds for ${quotaGroupId} (daily limit reached during turn); synthesizing final reply.`);
+      break;
+    }
 
     data = await makeApiCall(currentMessages);
   }
@@ -1444,7 +1503,7 @@ async function startBot() {
           const creatorName = msg.pushName || (msg.key.participant ? nameFor(msg.key.participant) : 'Someone');
           const creatorJid = msg.key.participant || remoteJid || null;
 
-          const interpretation = await pollCommands.interpretManualPollWithLLM(pollName, options, creatorName);
+          const interpretation = await pollCommands.interpretManualPollWithLLM(pollName, options, creatorName, remoteJid);
           if (!interpretation.isMatchScheduling) {
             console.log(`[poll] LLM interpreted poll ${pollId} ("${pollName}") as non-match scheduling in ${remoteJid}. Ignoring.`);
             continue;
@@ -1779,5 +1838,6 @@ module.exports = {
   hasTimeSpecifiedInTitle: pollCommands.hasTimeSpecifiedInTitle,
   handleGroupLineup,
   buildContextBlurb,
-  getResponse
+  getResponse,
+  resolveLlmQuotaGroupId
 };

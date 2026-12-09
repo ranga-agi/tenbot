@@ -56,6 +56,11 @@ const {
   normalizeDefaultRating,
   formatDefaultRatingLabel,
   getDefaultRating,
+  DEFAULT_MAX_LLM_CALLS_PER_DAY,
+  parseMaxLlmCallsPerDay,
+  normalizeMaxLlmCallsPerDay,
+  formatMaxLlmCallsPerDayLabel,
+  getMaxLlmCallsPerDay,
   getSuperAdminLids
 } = require('../lib/groupsConfig');
 const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
@@ -916,6 +921,100 @@ describe('groupsConfig', () => {
           const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'DefaultRatingGroupA', defaultRating: 'default' }, superJid, 'dm@s.whatsapp.net');
           assert.match(toolRes, /\*Default Rating:\* 3\.50/);
           assert.equal(loadRawConfig().groups[groupA].defaultRating, undefined);
+        }
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('maxLlmCallsPerDay per-group configuration', () => {
+    it('defaults to unlimited (null), validates >= 0 integers, supports defaults inheritance, unlimited override, default reset, and formatting', async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000077771@g.us';
+        const groupB = '120363000000077772@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(DEFAULT_MAX_LLM_CALLS_PER_DAY, null);
+        assert.equal(getGroupConfig().maxLlmCallsPerDay, null);
+        assert.equal(getMaxLlmCallsPerDay(null), null);
+        assert.equal(parseMaxLlmCallsPerDay('25'), 25);
+        assert.equal(parseMaxLlmCallsPerDay(0), 0);
+        assert.equal(parseMaxLlmCallsPerDay('unlimited'), null);
+        assert.equal(parseMaxLlmCallsPerDay('default'), null);
+        assert.equal(parseMaxLlmCallsPerDay(-1), undefined);
+        assert.equal(parseMaxLlmCallsPerDay(3.5), undefined);
+        assert.equal(parseMaxLlmCallsPerDay('abc'), undefined);
+        assert.equal(normalizeMaxLlmCallsPerDay('unlimited', 20), null);
+        assert.equal(normalizeMaxLlmCallsPerDay(10, 20), 10);
+        assert.equal(formatMaxLlmCallsPerDayLabel(null), 'Unlimited');
+        assert.equal(formatMaxLlmCallsPerDayLabel(0), '0 / day (Disabled)');
+        assert.equal(formatMaxLlmCallsPerDayLabel(1), '1 call / day');
+        assert.equal(formatMaxLlmCallsPerDayLabel(20), '20 calls / day');
+
+        const addedA = addGroup(groupA, {
+          name: 'LlmLimitGroupA',
+          maxLlmCallsPerDay: '15'
+        });
+        assert.equal(addedA.maxLlmCallsPerDay, 15);
+        assert.equal(getMaxLlmCallsPerDay(groupA), 15);
+        assert.equal(getGroupConfig(groupA).maxLlmCallsPerDay, 15);
+
+        const addedB = addGroup(groupB, { name: 'LlmLimitGroupB' });
+        assert.equal(addedB.maxLlmCallsPerDay, undefined);
+        assert.equal(getMaxLlmCallsPerDay(groupB), null);
+
+        assert.throws(() => addGroup('120363000000077773@g.us', { name: 'BadLlmGroup', maxLlmCallsPerDay: -5 }), /Invalid daily LLM call limit/);
+        assert.throws(() => updateGroupConfig(groupA, { maxLlmCallsPerDay: '2.5' }), /Invalid daily LLM call limit/);
+        assert.throws(() => updateGroupConfig(groupA, { maxLlmCallsPerDay: 'abc' }), /Invalid daily LLM call limit/);
+
+        assert.match(formatGroupConfig(groupA), /\*Max LLM Calls Per Day:\* 15 calls \/ day/);
+        assert.match(formatGroupConfig(groupB), /\*Max LLM Calls Per Day:\* Unlimited/);
+        assert.match(formatAllGroupsConfig(), /• Max LLM Calls Per Day: Unlimited/);
+
+        // Alias normalization + canonical storage
+        updateGroupConfig(groupA, { dailyLlmCallLimit: '0' });
+        assert.equal(getMaxLlmCallsPerDay(groupA), 0);
+        assert.equal(loadRawConfig().groups[groupA].dailyLlmCallLimit, undefined);
+        assert.equal(loadRawConfig().groups[groupA].maxLlmCallsPerDay, 0);
+        assert.match(formatGroupConfig(groupA), /\*Max LLM Calls Per Day:\* 0 \/ day \(Disabled\)/);
+
+        // Set global default and verify groupA inherits after 'default', while 'unlimited' overrides global default
+        const cfg = loadRawConfig();
+        cfg.defaults.maxLlmCallsPerDay = 30;
+        saveRawConfig(cfg);
+        assert.equal(getMaxLlmCallsPerDay(null), 30);
+        assert.equal(getMaxLlmCallsPerDay(groupB), 30);
+        assert.equal(getMaxLlmCallsPerDay(groupA), 0);
+        assert.match(formatAllGroupsConfig(), /• Max LLM Calls Per Day: 30 calls \/ day/);
+
+        updateGroupConfig(groupA, { maxLlmCallsPerDay: 'unlimited' });
+        assert.equal(loadRawConfig().groups[groupA].maxLlmCallsPerDay, null);
+        assert.equal(getMaxLlmCallsPerDay(groupA), null);
+        assert.match(formatGroupConfig(groupA), /\*Max LLM Calls Per Day:\* Unlimited/);
+
+        updateGroupConfig(groupA, { maxLlmCallsPerDay: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].maxLlmCallsPerDay, undefined);
+        assert.equal(getMaxLlmCallsPerDay(groupA), 30);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig LlmLimitGroupA maxLlmCallsPerDay=12', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Max LLM Calls Per Day:\* 12 calls \/ day/);
+          assert.equal(getMaxLlmCallsPerDay(groupA), 12);
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'LlmLimitGroupA', maxLlmCallsPerDay: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Max LLM Calls Per Day:\* 30 calls \/ day/);
+          assert.equal(loadRawConfig().groups[groupA].maxLlmCallsPerDay, undefined);
         }
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
