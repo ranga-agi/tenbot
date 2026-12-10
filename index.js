@@ -92,7 +92,6 @@ const {
   routeCommand,
   executeTool,
   isAddressedToBot,
-  isLikelyQuestion,
   stripLeadingTrigger,
   groupCommands,
   courtCommands,
@@ -591,12 +590,10 @@ async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
       text:
         'IMPORTANT SILENT-IGNORE RULE FOR THIS MESSAGE:\n' +
         'The user replied to/quoted a message or poll posted by Tenbot WITHOUT explicitly addressing @tenbot.\n' +
-        'ONLY respond if the user is genuinely asking a question whose answer you actually know from the tennis group context, ' +
-        'active/recurring polls, player availability, match lineups, court availability/bookings, player ratings, player activity, match scores, leaderboard, weather, or group chat history ' +
-        '(you may call tools first to look up the answer if needed).\n' +
-        'If the user is NOT asking a question for the bot (e.g. casual comment, acknowledgment, statement, or coordinating logistics like rides, balls, or running late with other players), ' +
-        'OR if you do NOT know the answer to their question from your data, tools, or chat history, ' +
-        'you MUST output EXACTLY `[NO_REPLY]` with no other text, explanation, or apology.'
+        'First determine whether the user is directing a question or request to Tenbot, or just making a comment/statement/acknowledgment/peer-to-peer coordination.\n' +
+        '1. If it is NOT a question or request directed at Tenbot (e.g. casual comment, acknowledgment like "Thanks!", "Sounds good", "Count me out", "Running 10 mins late", "I can bring extra balls", or players coordinating logistics with each other), you MUST output EXACTLY `[NO_REPLY]` with no other text, explanation, or apology.\n' +
+        '2. If it IS a question or request directed at Tenbot that you CAN answer or handle using your tools, tennis group context, polls, availability, lineups, court availability/bookings, ratings, activity, scores, leaderboard, weather, or chat history, process it (calling tools first if needed) and reply normally.\n' +
+        '3. If it IS a question or request directed at Tenbot that you CANNOT answer (don\'t know / missing data) or CANNOT do (e.g. checking with your creator, giving stock/financial advice, or unsupported actions), reply concisely and politely saying you don\'t know or cannot do that — do NOT output `[NO_REPLY]`.'
     });
   }
 
@@ -661,7 +658,7 @@ async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
         {
           role: 'user',
           content: quotedOnlyIfKnown
-            ? 'Based on the information retrieved, answer ONLY if it directly answers the user\'s question with information you actually know; otherwise respond with `[NO_REPLY]`.'
+            ? 'Based on the information retrieved, answer the user\'s question or request (or state clearly if you cannot answer or do it). Only respond with `[NO_REPLY]` if the message was just a comment or coordination not directed at Tenbot.'
             : 'Please provide a clear and direct answer to the user based on the information retrieved.'
         }
       ];
@@ -674,7 +671,7 @@ async function callClaude(sock, chatId, sender, promptText, msg, options = {}) {
 
   if (quotedOnlyIfKnown) {
     if (!replyText || /\[NO_REPLY\]/i.test(replyText) || /^\s*NO_REPLY\s*$/i.test(replyText)) {
-      console.log(`[quoted] Ignored unaddressed quote in ${chatId} from ${sender}: not a known question.`);
+      console.log(`[quoted] Ignored unaddressed quote in ${chatId} from ${sender}: determined to be a comment.`);
       return null;
     }
   } else if (!replyText) {
@@ -772,11 +769,8 @@ async function getResponse(sock, rawText, chatId, sender, msg, contextOverride =
   }
   if (!normalizedPromptText) return null;
 
-  // 3.5 Unaddressed quotes of bot messages or bot-created polls: only respond to questions the bot knows
+  // 3.5 Unaddressed quotes of bot messages or bot-created polls: let the LLM classify comments vs questions/requests
   if (isQuotedBotUnaddressed) {
-    if (!isLikelyQuestion(normalizedPromptText)) {
-      return null;
-    }
     try {
       return await callClaude(sock, chatId, sender, promptText, msg, { quotedOnlyIfKnown: true, context });
     } catch (err) {

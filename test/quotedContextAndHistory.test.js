@@ -2,7 +2,7 @@ const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const messageHistory = require('../lib/messageHistory');
 const { sendMessageAndRecord } = require('../lib/botMessage');
-const { extractQuotedContext, isAddressedToBot, isQuotingBotMessageOrPoll, isLikelyQuestion } = require('../lib/commands/index');
+const { extractQuotedContext, isAddressedToBot, isQuotingBotMessageOrPoll } = require('../lib/commands/index');
 const { getResponse } = require('../index');
 const anthropic = require('../lib/anthropic');
 const pollCommands = require('../lib/commands/poll');
@@ -231,25 +231,15 @@ describe('Quoted Message Context & Bot Message Recording', () => {
     });
   });
 
-  describe('isLikelyQuestion & quoted bot reply gating in getResponse', () => {
-    it('identifies questions vs non-question comments', () => {
-      assert.equal(isLikelyQuestion('Thanks!'), false);
-      assert.equal(isLikelyQuestion("I'll bring extra balls"), false);
-      assert.equal(isLikelyQuestion('I can bring new balls'), false);
-      assert.equal(isLikelyQuestion('Running 10 mins late'), false);
-      assert.equal(isLikelyQuestion('Count me out'), false);
-      assert.equal(isLikelyQuestion('Who is playing?'), true);
-      assert.equal(isLikelyQuestion('Who is playing'), true);
-      assert.equal(isLikelyQuestion('Are courts booked'), true);
-      assert.equal(isLikelyQuestion('I voted earlier, why am I on waitlist'), true);
-    });
-
-    it('ignores non-question replies quoting a bot message or bot-created poll without calling Claude', async () => {
+  describe('LLM-based quoted bot reply classification in getResponse', () => {
+    it('routes unaddressed comment quotes to Claude with silent-ignore rule and suppresses [NO_REPLY]', async () => {
       const origCall = anthropic.callAnthropicMessages;
       let apiCalls = 0;
-      anthropic.callAnthropicMessages = async () => {
+      let seenSystemTexts = [];
+      anthropic.callAnthropicMessages = async ({ system }) => {
         apiCalls++;
-        return { content: [{ type: 'text', text: 'Should not be called' }] };
+        seenSystemTexts = (system || []).map((b) => b.text || '');
+        return { content: [{ type: 'text', text: '[NO_REPLY]' }] };
       };
       try {
         const sock = { user: { id: '16693124812@s.whatsapp.net', lid: '24104010813588@lid' } };
@@ -269,20 +259,22 @@ describe('Quoted Message Context & Bot Message Recording', () => {
         };
         const res = await getResponse(sock, 'I can bring extra balls', testChatId, 'Conrad', quoteMsg, ctx);
         assert.equal(res, null);
-        assert.equal(apiCalls, 0);
+        assert.equal(apiCalls, 1);
+        assert.ok(seenSystemTexts.some((t) => t.includes('IMPORTANT SILENT-IGNORE RULE')));
+        assert.ok(seenSystemTexts.some((t) => t.includes('CANNOT answer') && t.includes('CANNOT do')));
       } finally {
         anthropic.callAnthropicMessages = origCall;
       }
     });
 
-    it('suppresses reply when quoting a bot poll with an unknown question ([NO_REPLY]), but replies to known questions or explicit @tenbot', async () => {
+    it('replies when quoting a bot message with a question/request it cannot answer or do, replies to known questions, and bypasses silent-ignore on explicit @tenbot', async () => {
       const origCall = anthropic.callAnthropicMessages;
       let seenSystemTexts = [];
       anthropic.callAnthropicMessages = async ({ system, messages }) => {
         seenSystemTexts = (system || []).map((b) => b.text || '');
         const lastUser = messages[messages.length - 1]?.content || '';
-        if (/bringing balls/i.test(lastUser)) {
-          return { content: [{ type: 'text', text: '[NO_REPLY]' }] };
+        if (/check with your creator/i.test(lastUser)) {
+          return { content: [{ type: 'text', text: "Sorry, I can't check with my creator directly." }] };
         }
         if (/why wasn't I mentioned/i.test(lastUser)) {
           return { content: [{ type: 'text', text: 'You voted after the reminder was sent.' }] };
@@ -298,12 +290,12 @@ describe('Quoted Message Context & Bot Message Recording', () => {
           recurringPolls: new Map()
         };
 
-        const unknownQMsg = {
-          key: { remoteJid: testChatId, id: 'reply_unknown_q' },
-          message: { extendedTextMessage: { text: 'Who is bringing balls?', contextInfo: { stanzaId: 'bot_poll_1' } } }
+        const cannotDoMsg = {
+          key: { remoteJid: testChatId, id: 'reply_cannot_do' },
+          message: { extendedTextMessage: { text: 'Can you please check with your creator', contextInfo: { stanzaId: 'bot_msg_1', participant: '16693124812@s.whatsapp.net', quotedMessage: { conversation: "Sorry, I can't give stock advice." } } } }
         };
-        const unknownRes = await getResponse(sock, 'Who is bringing balls?', testChatId, 'Conrad', unknownQMsg, ctx);
-        assert.equal(unknownRes, null);
+        const cannotDoRes = await getResponse(sock, 'Can you please check with your creator', testChatId, 'Conrad', cannotDoMsg, ctx);
+        assert.equal(cannotDoRes, "Sorry, I can't check with my creator directly.");
         assert.ok(seenSystemTexts.some((t) => t.includes('IMPORTANT SILENT-IGNORE RULE')));
 
         const knownQMsg = {
