@@ -262,6 +262,136 @@ function recordName(jid, name, explicitPn = null) {
 }
 
 /**
+ * Extracts WhatsApp group member label (tag) updates or message context labels from a Baileys message.
+ * Handles both explicit ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE (30) events (set/update/clear)
+ * and passive contextInfo.memberLabel fields attached to incoming group messages.
+ */
+function extractMemberLabelUpdate(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const rawMsg = msg.message || msg.update?.message || null;
+  if (!rawMsg || typeof rawMsg !== 'object') return null;
+
+  const fallbackMsgTs = msg.messageTimestamp ?? msg.update?.messageTimestamp ?? null;
+  const candidates = [];
+  const seen = new Set();
+  const wrapperKeys = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'deviceSentMessage',
+    'botInvokeMessage',
+    'associatedChildMessage',
+    'groupStatusMentionMessage',
+    'protocolMessage'
+  ];
+
+  const enqueue = (obj, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 5 || seen.has(obj)) return;
+    seen.add(obj);
+    candidates.push(obj);
+    const norm = unwrapMessageContent(obj);
+    if (norm && typeof norm === 'object' && norm !== obj) {
+      enqueue(norm, depth + 1);
+    }
+    for (const wk of wrapperKeys) {
+      if (obj[wk]?.message && typeof obj[wk].message === 'object') {
+        enqueue(obj[wk].message, depth + 1);
+      }
+      if (wk === 'protocolMessage' && obj[wk]?.editedMessage && typeof obj[wk].editedMessage === 'object') {
+        enqueue(obj[wk].editedMessage, depth + 1);
+      }
+    }
+  };
+  enqueue(rawMsg, 0);
+
+  const labelChangeType = proto?.Message?.ProtocolMessage?.Type?.GROUP_MEMBER_LABEL_CHANGE ?? 30;
+  for (const layer of candidates) {
+    const pMsg = layer.protocolMessage;
+    if (pMsg && (pMsg.type === labelChangeType || pMsg.type === 30 || pMsg.type === 'GROUP_MEMBER_LABEL_CHANGE')) {
+      const ml = pMsg.memberLabel;
+      const rawLabel = typeof ml?.label === 'string' ? ml.label.trim() : '';
+      return {
+        isChangeEvent: true,
+        label: rawLabel || null,
+        labelTimestamp: ml?.labelTimestamp ?? null,
+        messageTimestamp: fallbackMsgTs
+      };
+    }
+  }
+
+  for (const layer of candidates) {
+    if (layer.contextInfo?.memberLabel) {
+      const ml = layer.contextInfo.memberLabel;
+      const rawLabel = typeof ml.label === 'string' ? ml.label.trim() : '';
+      if (rawLabel) {
+        return {
+          isChangeEvent: false,
+          label: rawLabel,
+          labelTimestamp: ml.labelTimestamp ?? null,
+          messageTimestamp: fallbackMsgTs
+        };
+      }
+    }
+    for (const val of Object.values(layer)) {
+      if (val && typeof val === 'object' && !Array.isArray(val) && val.contextInfo?.memberLabel) {
+        const ml = val.contextInfo.memberLabel;
+        const rawLabel = typeof ml.label === 'string' ? ml.label.trim() : '';
+        if (rawLabel) {
+          return {
+            isChangeEvent: false,
+            label: rawLabel,
+            labelTimestamp: ml.labelTimestamp ?? null,
+            messageTimestamp: fallbackMsgTs
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function syncMemberLabelFromMessage(msg, groupName = null) {
+  const remoteJid = msg?.key?.remoteJid || msg?.update?.key?.remoteJid;
+  if (!remoteJid || !remoteJid.endsWith('@g.us')) return null;
+
+  const info = extractMemberLabelUpdate(msg);
+  if (!info) return null;
+
+  const rawParticipant =
+    msg.key?.participantLid ||
+    msg.key?.participant ||
+    msg.participant ||
+    msg.key?.participantPn ||
+    msg.participantPn ||
+    null;
+  if (!rawParticipant) return null;
+
+  const normParticipant = jidNormalizedUser(rawParticipant) || rawParticipant;
+  const rawPn = msg.key?.participantPn || msg.participantPn || (normParticipant.endsWith('@s.whatsapp.net') ? normParticipant : null);
+  const senderPn = rawPn ? (jidNormalizedUser(rawPn) || rawPn) : null;
+  const pushName = msg.pushName ? String(msg.pushName).trim() : null;
+
+  const res = namesStore.setGroupMemberTag(normParticipant, remoteJid, info.label, {
+    pn: senderPn,
+    pushName,
+    labelTimestamp: info.labelTimestamp,
+    messageTimestamp: info.messageTimestamp,
+    isChangeEvent: info.isChangeEvent
+  });
+
+  if (res?.changed) {
+    const labelLog = res.memberTag ? `set to "${res.memberTag}"` : `cleared (was "${res.previousTag}")`;
+    const memberDisplay = namesStore.getName(res.id) || res.id;
+    console.log(`[${groupName || remoteJid}] [member-tag] ${memberDisplay} (${res.id}) group tag ${labelLog}`);
+  }
+  return res;
+}
+
+/**
  * Decrypts a WhatsApp secretEncryptedMessage edit using the original message's secret key.
  */
 function toBufferField(val) {
@@ -1463,18 +1593,28 @@ async function startBot() {
         }
       }
 
-      // Edited message in WhatsApp (supports protocolMessage, secretEncryptedMessage, and editedMessage)
-      const editDetails = getEditedMessageDetails(msg, messageStore);
-      if (editDetails && editDetails.text) {
-        await handleEditedMessage(sock, msg, editDetails, groupName);
-        continue;
-      }
-
       const senderPn = msg.key?.participantPn ? jidNormalizedUser(msg.key.participantPn) : (msg.participantPn ? jidNormalizedUser(msg.participantPn) : null);
       if (msg.pushName && msg.key?.participant) {
         recordName(msg.key.participant, msg.pushName, senderPn);
       } else if (msg.pushName && !msg.key?.fromMe && remoteJid && !remoteJid.endsWith('@g.us')) {
         recordName(remoteJid, msg.pushName, remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : null);
+      }
+
+      if (isGroup) {
+        const memberLabelInfo = extractMemberLabelUpdate(msg);
+        if (memberLabelInfo) {
+          syncMemberLabelFromMessage(msg, groupName);
+          if (memberLabelInfo.isChangeEvent) {
+            continue;
+          }
+        }
+      }
+
+      // Edited message in WhatsApp (supports protocolMessage, secretEncryptedMessage, and editedMessage)
+      const editDetails = getEditedMessageDetails(msg, messageStore);
+      if (editDetails && editDetails.text) {
+        await handleEditedMessage(sock, msg, editDetails, groupName);
+        continue;
       }
 
       if (!msg.key?.fromMe && remoteJid && remoteJid.endsWith('@g.us')) {
@@ -1706,6 +1846,9 @@ async function startBot() {
         }
 
         if (update && (update.message || update.editedMessage || update.protocolMessage || update.secretEncryptedMessage)) {
+          if (isGroup) {
+            syncMemberLabelFromMessage({ key, update, message: update.message || update }, groupName);
+          }
           const editDetails = getEditedMessageDetails({ key, update: { message: update.message || update, messageTimestamp: update.messageTimestamp } }, messageStore);
           if (editDetails && editDetails.text) {
             await handleEditedMessage(sock, { key, message: update.message || update }, editDetails, groupName);
@@ -1833,6 +1976,8 @@ module.exports = {
   decryptMessageEdit,
   tryDecryptMessageEdit,
   extractText,
+  extractMemberLabelUpdate,
+  syncMemberLabelFromMessage,
   extractNamedPlayersFromTitle: pollCommands.extractNamedPlayersFromTitle,
   resolveManualPollPlayers: pollCommands.resolveManualPollPlayers,
   hasTimeSpecifiedInTitle: pollCommands.hasTimeSpecifiedInTitle,
