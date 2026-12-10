@@ -12,6 +12,7 @@ const {
   evaluateSetWinner,
   scoreSetPoints,
   migrateDefMatchesToVs,
+  migrateSlashRecordedMatches,
   getRecentMatches,
   getScores,
   findMatchByIdOrIndex,
@@ -148,6 +149,8 @@ describe('stats', () => {
       assert.deepEqual(splitPlayers('Alice + Bob'), ['Alice', 'Bob']);
       assert.deepEqual(splitPlayers('Alice and Bob'), ['Alice', 'Bob']);
       assert.deepEqual(splitPlayers('Alice, Bob'), ['Alice', 'Bob']);
+      assert.deepEqual(splitPlayers('Alice/Bob'), ['Alice', 'Bob']);
+      assert.deepEqual(splitPlayers('Alice / Bob'), ['Alice', 'Bob']);
       assert.deepEqual(splitPlayers('Single Player'), ['Single Player']);
       assert.deepEqual(splitPlayers(['Alice', 'Bob']), ['Alice', 'Bob']);
       assert.deepEqual(splitPlayers(''), []);
@@ -357,6 +360,35 @@ describe('stats', () => {
 
       const formatted = formatLeaderboard();
       assert.match(formatted, /🥇 \*Charlie\* — \*5\.50 avg\*\n   1W–1L sets • 17 pts • 10–9 games \(\+1\)/);
+    });
+
+    it('should resolve tied-set tiebreaker scores like "6-6 (10-7 tiebreaker)" via handleScoreCommand', () => {
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+      try {
+        resetStatsStore();
+        const res = handleScoreCommand('!score Joe and Rajah vs Mark and Karan 6-6 (10-7 tiebreaker)');
+        assert.match(res, /Recorded: Joe & Rajah vs Mark & Karan \(7-6\)\./);
+
+        const leaderboard = getLeaderboard();
+        const joe = leaderboard.find((p) => p.name === 'Joe');
+        const mark = leaderboard.find((p) => p.name === 'Mark');
+        assert.equal(joe.wins, 1);
+        assert.equal(joe.losses, 0);
+        assert.equal(joe.points, 11);
+        assert.equal(joe.gamesWon, 7);
+        assert.equal(joe.gamesLost, 6);
+        assert.equal(mark.wins, 0);
+        assert.equal(mark.losses, 1);
+        assert.equal(mark.points, 5);
+      } finally {
+        if (origRatingsRaw !== null) {
+          ratings.save(JSON.parse(origRatingsRaw));
+        } else if (fs.existsSync(RATINGS_FILE)) {
+          fs.unlinkSync(RATINGS_FILE);
+          ratings.save({ players: {} });
+        }
+      }
     });
 
     it('should treat incomplete sets as a win only when leader won at least 4 games', () => {
@@ -1521,6 +1553,90 @@ describe('stats', () => {
         } finally {
           groupsConfig.getGroupConfig = origGetCfg;
           if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          resetStatsStore();
+        }
+      });
+    });
+
+    describe('migrateSlashRecordedMatches', () => {
+      it('should split old A/B vs C/D score records, fix ratings, remove composite keys, and be idempotent', () => {
+        const GROUP_ID = '120363403838804777@g.us';
+        const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+        const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+        const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+
+        try {
+          resetStatsStore();
+          ratings.setRating('SlashAlice', 3.0);
+          ratings.setRating('SlashBob', 3.0);
+          ratings.setRating('SlashCharlie', 3.0);
+          ratings.setRating('SlashDave', 3.0);
+          // Simulate bogus composite entries created by an old unsplit "A/B vs C/D" report
+          ratings.setRating('SlashAlice/SlashBob', 3.06);
+          ratings.setRating('SlashCharlie/SlashDave', 2.94);
+
+          const oldMatch = {
+            id: 'm_slash_legacy_1',
+            winner: 'SlashAlice/SlashBob',
+            loser: 'SlashCharlie/SlashDave',
+            winners: ['SlashAlice/SlashBob'],
+            losers: ['SlashCharlie/SlashDave'],
+            score: '6-4 6-2',
+            sets: [[6, 4], [6, 2]],
+            format: 'vs',
+            ratingChanges: [
+              { name: 'SlashAlice/SlashBob', delta: 0.06, from: 3.0, to: 3.06 },
+              { name: 'SlashCharlie/SlashDave', delta: -0.06, from: 3.0, to: 2.94 }
+            ],
+            date: new Date().toISOString(),
+            chatId: GROUP_ID
+          };
+          saveGroupScores(GROUP_ID, [oldMatch]);
+
+          const migratedCount = migrateSlashRecordedMatches();
+          assert.equal(migratedCount, 1);
+
+          const updated = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+          assert.equal(updated.length, 1);
+          assert.equal(updated[0].winner, 'SlashAlice & SlashBob');
+          assert.equal(updated[0].loser, 'SlashCharlie & SlashDave');
+          assert.deepEqual(updated[0].winners, ['SlashAlice', 'SlashBob']);
+          assert.deepEqual(updated[0].losers, ['SlashCharlie', 'SlashDave']);
+          assert.deepEqual(updated[0].ratingChanges.map((c) => c.name), [
+            'SlashAlice',
+            'SlashBob',
+            'SlashCharlie',
+            'SlashDave'
+          ]);
+
+          // Composite bogus rating entries removed; individual players received 6-4 6-2 (+0.06 / -0.06)
+          assert.equal(ratings.findPlayer('SlashAlice/SlashBob'), null);
+          assert.equal(ratings.findPlayer('SlashCharlie/SlashDave'), null);
+          assert.equal(ratings.getRating('SlashAlice'), 3.06);
+          assert.equal(ratings.getRating('SlashBob'), 3.06);
+          assert.equal(ratings.getRating('SlashCharlie'), 2.94);
+          assert.equal(ratings.getRating('SlashDave'), 2.94);
+
+          // Leaderboard now credits all 4 individual players instead of A/B
+          const board = getLeaderboard(GROUP_ID, { skipPrune: true });
+          assert.deepEqual(
+            board.map((p) => p.name).sort(),
+            ['SlashAlice', 'SlashBob', 'SlashCharlie', 'SlashDave']
+          );
+
+          // Second run is a no-op and does not double-apply ratings
+          const secondRun = migrateSlashRecordedMatches();
+          assert.equal(secondRun, 0);
+          assert.equal(ratings.getRating('SlashAlice'), 3.06);
+          assert.equal(ratings.getRating('SlashCharlie'), 2.94);
+        } finally {
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          if (origRatingsRaw !== null) {
+            ratings.save(JSON.parse(origRatingsRaw));
+          } else if (fs.existsSync(RATINGS_FILE)) {
+            fs.unlinkSync(RATINGS_FILE);
+            ratings.save({ players: {} });
+          }
           resetStatsStore();
         }
       });

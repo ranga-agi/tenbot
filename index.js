@@ -1220,6 +1220,7 @@ async function handleMessage(sock, msg, groupName) {
 if (require.main === module) {
   playerActivity.migrateLegacyActivityFile();
   stats.migrateDefMatchesToVs();
+  stats.migrateSlashRecordedMatches();
   pollCommands.cleanupExpiredPolls(getPollContext());
   setInterval(() => {
     pollCommands.cleanupExpiredPolls(getPollContext());

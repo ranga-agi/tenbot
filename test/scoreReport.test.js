@@ -85,6 +85,27 @@ describe('scoreReport', () => {
     assert.deepEqual(hyphenReport.losers, ['John', 'Alex']);
     assert.deepEqual(hyphenReport.sets, [[6, 4], [7, 5]]);
 
+    const slashReport = parseScoreReport('Mike/Sara vs John/Alex 6-4 7-5', dummyOptions);
+    assert.ok(slashReport);
+    assert.deepEqual(slashReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(slashReport.losers, ['John', 'Alex']);
+    assert.deepEqual(slashReport.sets, [[6, 4], [7, 5]]);
+
+    const slashSpacedReport = parseScoreReport('Mike / Sara beat John / Alex (6-4, 6-2)', dummyOptions);
+    assert.ok(slashSpacedReport);
+    assert.deepEqual(slashSpacedReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(slashSpacedReport.losers, ['John', 'Alex']);
+    assert.deepEqual(slashSpacedReport.sets, [[6, 4], [6, 2]]);
+
+    const slashLostToReport = parseScoreReport('John/Alex lost to Mike/Sara 6-4', dummyOptions);
+    assert.ok(slashLostToReport);
+    assert.deepEqual(slashLostToReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(slashLostToReport.losers, ['John', 'Alex']);
+    assert.deepEqual(slashLostToReport.sets, [[6, 4]]);
+
+    // No score provided on "A/B vs C/D" still returns null
+    assert.equal(parseScoreReport('Mike/Sara vs John/Alex', dummyOptions), null);
+
     const knownHyphenatedPlayer = parseScoreReport('Mary-Jane vs Bob (6-4, 7-5)', dummyOptions);
     assert.ok(knownHyphenatedPlayer);
     assert.deepEqual(knownHyphenatedPlayer.winners, ['Mary-Jane']);
@@ -100,6 +121,42 @@ describe('scoreReport', () => {
     const report = parseScoreReport('Alice def Bob 7-6(4) 6-4', dummyOptions);
     assert.ok(report);
     assert.deepEqual(report.sets, [[7, 6], [6, 4]]);
+  });
+
+  it('should parse tied sets with parenthesized tiebreaker scores like "6-6 (10-7 tiebreaker)"', () => {
+    const reportWin = parseScoreReport('Mike & Sara vs John & Alex 6-6 (10-7 tiebreaker)', dummyOptions);
+    assert.ok(reportWin);
+    assert.deepEqual(reportWin.winners, ['Mike', 'Sara']);
+    assert.deepEqual(reportWin.losers, ['John', 'Alex']);
+    assert.deepEqual(reportWin.sets, [[7, 6]]);
+
+    const reportLoss = parseScoreReport('Mike & Sara vs John & Alex 6-6 (7-10 tiebreaker)', dummyOptions);
+    assert.ok(reportLoss);
+    assert.deepEqual(reportLoss.sets, [[6, 7]]);
+
+    const reportCompact = parseScoreReport('Mike & Sara beat John & Alex 6-6(7-4)', dummyOptions);
+    assert.ok(reportCompact);
+    assert.deepEqual(reportCompact.sets, [[7, 6]]);
+
+    const reportSevenSix = parseScoreReport('Mike & Sara vs John & Alex 7-6 (10-7 tiebreaker)', dummyOptions);
+    assert.ok(reportSevenSix);
+    assert.deepEqual(reportSevenSix.sets, [[7, 6]]);
+
+    const reportThirdSetTb = parseScoreReport('Mike & Sara vs John & Alex 6-4 4-6 (10-7 tiebreaker)', dummyOptions);
+    assert.ok(reportThirdSetTb);
+    assert.deepEqual(reportThirdSetTb.sets, [[6, 4], [4, 6], [10, 7]]);
+
+    const reportCommaThirdSetTb = parseScoreReport('Mike & Sara vs John & Alex 6-4, 4-6, (10-7 tiebreaker)', dummyOptions);
+    assert.ok(reportCommaThirdSetTb);
+    assert.deepEqual(reportCommaThirdSetTb.sets, [[6, 4], [4, 6], [10, 7]]);
+
+    const reportBareTb = parseScoreReport('Mike & Sara vs John & Alex 6-4 4-6 10-7 tiebreaker', dummyOptions);
+    assert.ok(reportBareTb);
+    assert.deepEqual(reportBareTb.sets, [[6, 4], [4, 6], [10, 7]]);
+
+    const reportWrapped = parseScoreReport('Mike & Sara vs John & Alex (6-4, 6-6 (10-7 tb))', dummyOptions);
+    assert.ok(reportWrapped);
+    assert.deepEqual(reportWrapped.sets, [[6, 4], [7, 6]]);
   });
 
   it('should parse "we won" using findMatchup resolver', () => {

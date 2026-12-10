@@ -26,6 +26,8 @@ describe('playerCommands', () => {
       assert.deepEqual(parseSide('Mike + Sara'), ['Mike', 'Sara']);
       assert.deepEqual(parseSide('Mike-Sara'), ['Mike', 'Sara']);
       assert.deepEqual(parseSide('Mike - Sara'), ['Mike', 'Sara']);
+      assert.deepEqual(parseSide('Mike/Sara'), ['Mike', 'Sara']);
+      assert.deepEqual(parseSide('Mike / Sara'), ['Mike', 'Sara']);
     });
 
     it('should return a single player when no delimiter exists', () => {
@@ -305,6 +307,54 @@ describe('playerCommands', () => {
         winners: ['Mike', 'Sara'],
         losers: ['John', 'Alex'],
         sets: [[6, 4], [7, 5]],
+        format: 'vs'
+      });
+
+      const resSlashPlayers = parseMatchResultExpression('Mike/Sara vs John/Alex 6-4 7-5');
+      assert.deepEqual(resSlashPlayers, {
+        winners: ['Mike', 'Sara'],
+        losers: ['John', 'Alex'],
+        sets: [[6, 4], [7, 5]],
+        format: 'vs'
+      });
+
+      const resSlashSpaced = parseMatchResultExpression('Mike / Sara beat John / Alex (6-4, 7-5)');
+      assert.deepEqual(resSlashSpaced, {
+        winners: ['Mike', 'Sara'],
+        losers: ['John', 'Alex'],
+        sets: [[6, 4], [7, 5]],
+        format: 'vs'
+      });
+
+      const resTiedTiebreaker = parseMatchResultExpression('Joe and Rajah vs Mark and Karan 6-6 (10-7 tiebreaker)');
+      assert.deepEqual(resTiedTiebreaker, {
+        winners: ['Joe', 'Rajah'],
+        losers: ['Mark', 'Karan'],
+        sets: [[7, 6]],
+        format: 'vs'
+      });
+
+      const resTiedTiebreakerLoss = parseMatchResultExpression('Joe and Rajah vs Mark and Karan 6-6 (7-10 tiebreaker)');
+      assert.deepEqual(resTiedTiebreakerLoss, {
+        winners: ['Joe', 'Rajah'],
+        losers: ['Mark', 'Karan'],
+        sets: [[6, 7]],
+        format: 'vs'
+      });
+
+      const resSevenSixTiebreaker = parseMatchResultExpression('Joe and Rajah vs Mark and Karan 7-6 (10-7 tb)');
+      assert.deepEqual(resSevenSixTiebreaker, {
+        winners: ['Joe', 'Rajah'],
+        losers: ['Mark', 'Karan'],
+        sets: [[7, 6]],
+        format: 'vs'
+      });
+
+      const resThirdSetTiebreaker = parseMatchResultExpression('Joe and Rajah vs Mark and Karan 6-4 4-6 (10-7 tiebreaker)');
+      assert.deepEqual(resThirdSetTiebreaker, {
+        winners: ['Joe', 'Rajah'],
+        losers: ['Mark', 'Karan'],
+        sets: [[6, 4], [4, 6], [10, 7]],
         format: 'vs'
       });
     });
