@@ -1942,10 +1942,9 @@ describe('pollCommands', () => {
       await checkCourtReleasesForPoll(mockSock, 'poll_heed', pollState, context, t0 + 1815 * 60 * 1000);
       assert.equal(pollState.courtReleaseWarningsSent.includes(70), true);
 
-      // Players heed warning! 2 more players vote -> 9 players now (needs 3 courts)
-      for (let i = 8; i <= 9; i++) {
+      // Players heed warning! 4 more players vote -> 11 players now (>= 3 on Court 3, needs 3 courts)
+      for (let i = 8; i <= 11; i++) {
         voteBuffer.set(`voter${i}@s.whatsapp.net`, {
-          pollUpdateMessageKey: { remoteJid: 'group1@g.us' },
           pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
           vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
         });
@@ -1956,7 +1955,7 @@ describe('pollCommands', () => {
       await checkCourtReleasesForPoll(mockSock, 'poll_heed', pollState, context, t0 + 1820 * 60 * 1000);
 
       assert.equal(pollState.courtReleasesDone.includes(70), true);
-      assert.equal(pollState.prebookedCourts.length, 3, 'Court 3 should NOT be cancelled because 9 players need 3 courts');
+      assert.equal(pollState.prebookedCourts.length, 3, 'Court 3 should NOT be cancelled because 11 players (>= 3 on Court 3) keep all 3 courts');
       const cancelMsg = messagesSent.find((m) => m.msg.text.includes('cancelled'));
       assert.equal(cancelMsg, undefined, 'No cancellation message should be sent');
     });
@@ -2033,7 +2032,7 @@ describe('pollCommands', () => {
       assert.equal(pollState.prebookedCourts[0].court, 'Court 1');
     });
 
-    it('should cancel court at 80% if 10 players at 70% dropped to 7 after that (Example 3)', async () => {
+    it('should cancel court at 80% if 11 players at 70% dropped to 7 after that (Example 3)', async () => {
       const messagesSent = [];
       const mockSock = {
         sendMessage: async (jid, msg) => { messagesSent.push({ jid, msg }); }
@@ -2062,11 +2061,10 @@ describe('pollCommands', () => {
         invalidSlotVotesNotified: []
       };
 
-      // 10 votes initially
+      // 11 votes initially (>= 3 players on Court 3)
       const voteBuffer = new Map();
-      for (let i = 1; i <= 10; i++) {
+      for (let i = 1; i <= 11; i++) {
         voteBuffer.set(`voter${i}@s.whatsapp.net`, {
-          pollUpdateMessageKey: { remoteJid: 'group1@g.us' },
           pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
           vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
         });
@@ -2081,15 +2079,16 @@ describe('pollCommands', () => {
       });
       const context = { messageStore, persistPolls: () => {} };
 
-      // At 70% mark (T0 + 1820 mins) with 10 players -> no court cancelled
+      // At 70% mark (T0 + 1820 mins) with 11 players -> no court cancelled
       await checkCourtReleasesForPoll(mockSock, 'poll_ex3', pollState, context, t0 + 1820 * 60 * 1000);
       assert.equal(pollState.prebookedCourts.length, 3);
       assert.equal(pollState.courtReleasesDone.includes(70), true);
 
-      // 3 players unvote -> now 7 players
+      // 4 players unvote -> now 7 players
       voteBuffer.delete('voter8@s.whatsapp.net');
       voteBuffer.delete('voter9@s.whatsapp.net');
       voteBuffer.delete('voter10@s.whatsapp.net');
+      voteBuffer.delete('voter11@s.whatsapp.net');
 
       // At 80% warning (T0 + 2075 mins) -> sends warning for Court 3
       await checkCourtReleasesForPoll(mockSock, 'poll_ex3', pollState, context, t0 + 2075 * 60 * 1000);
@@ -2216,7 +2215,7 @@ describe('pollCommands', () => {
       assert.ok(cancelMsg, 'Cancellation message mentions multiple courts');
     });
 
-    it('should combine votes across split sibling polls (12 + 4 slots, 9 + 4 = 13 votes) so all 4 courts are kept', async () => {
+    it('should combine votes across split sibling polls (12 + 4 slots, 11 + 4 = 15 votes) so all 4 courts are kept', async () => {
       const messagesSent = [];
       const cancelledResIds = [];
       const origCancel = scvcc.cancelCourtReservation;
@@ -2260,7 +2259,7 @@ describe('pollCommands', () => {
         invalidSlotVotesNotified: [],
         voteBuffer: new Map()
       };
-      for (let i = 1; i <= 9; i++) {
+      for (let i = 1; i <= 11; i++) {
         part1.voteBuffer.set(`voter${i}@s.whatsapp.net`, {
           pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
           vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
@@ -2285,10 +2284,10 @@ describe('pollCommands', () => {
         invalidSlotVotesNotified: [],
         voteBuffer: new Map()
       };
-      for (let i = 10; i <= 13; i++) {
+      for (let i = 12; i <= 15; i++) {
         part2.voteBuffer.set(`voter${i}@s.whatsapp.net`, {
           pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
-          vote: { selectedOptions: [makeOptHash(`Player ${i + 3}`)] }
+          vote: { selectedOptions: [makeOptHash(`Player ${i + 1}`)] }
         });
       }
 
@@ -2309,7 +2308,7 @@ describe('pollCommands', () => {
         await checkCourtReleases(mockSock, context, t0 + 2080 * 60 * 1000); // 80%
         await checkCourtReleases(mockSock, context, t0 + 2340 * 60 * 1000); // 90%
 
-        assert.deepEqual(cancelledResIds, [], 'Must NOT cancel any court when 13 total voters need 4 courts');
+        assert.deepEqual(cancelledResIds, [], 'Must NOT cancel any court when 15 total voters (>= 3 on Court 4) need 4 courts');
         assert.equal(part1.prebookedCourts.length, 4);
         assert.equal(part2.prebookedCourts.length, 4);
         assert.equal(messagesSent.length, 0, 'Must NOT send insufficient-player warnings or cancellation notices');
@@ -2998,6 +2997,335 @@ describe('pollCommands', () => {
         );
         assert.equal(schedNoQuiet.optionBApplied, false);
         assert.equal(schedNoQuiet.checkpoints[schedNoQuiet.checkpoints.length - 1].checkpointTime, new Date('2026-10-24T10:15:00.000Z').getTime());
+      });
+    });
+
+    describe('partially filled court cancellation (30-min warning, reset on vote, skip at >= 3 votes)', () => {
+      const { processPollVoteEvent } = require('../lib/commands/poll');
+
+      it('sends 30-min warning for 1-player partial court, cancels cleanly keeping poll active, and rebooks only when votes increase', async () => {
+        const origBookCourt = scvcc.bookCourt;
+        const origCheckAvail = scvcc.checkCourtAvailability;
+        const origCancel = scvcc.cancelCourtReservation;
+        const bookCalls = [];
+        const cancelledIds = [];
+        const messagesSent = [];
+
+        scvcc.checkCourtAvailability = async () => ({
+          slots: [{ time: '9:00pm', courts: [{ court: 'Court 1', status: 'available', availableMinutes: 90 }] }]
+        });
+        scvcc.bookCourt = async (params) => {
+          bookCalls.push(params);
+          return { success: true, court: 'Court 1', date: '10/20/2026', time: '9:00pm', reservationId: 'rebooked-1', players: params.players };
+        };
+        scvcc.cancelCourtReservation = async (id) => {
+          cancelledIds.push(id);
+          return { success: true };
+        };
+
+        const mockSock = { sendMessage: async (jid, msg, opts) => { messagesSent.push({ jid, msg, opts }); } };
+        const pollState = {
+          remoteJid: 'group1@g.us',
+          createdAt: new Date(t0).toISOString(),
+          playAt: new Date(playAt).toISOString(),
+          options: Array.from({ length: 4 }, (_, i) => `Player ${i + 1}`),
+          size: 4,
+          type: 'fixed',
+          status: 'active',
+          prebookedCourts: [{ court: 'Court 1', player: 'P1', time: '9:00pm' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: 'res-partial-1', time: '9:00pm' }],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          releasedCourts: [],
+          invalidSlotVotesNotified: [],
+          voteBuffer: new Map([
+            ['voter1@s.whatsapp.net', {
+              pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter1@s.whatsapp.net' },
+              vote: { selectedOptions: [makeOptHash('Player 1')] },
+              senderTimestampMs: t0 + 1000
+            }]
+          ])
+        };
+        const pollCreationMsg = {
+          messageContextInfo: { messageSecret: Buffer.from('secret') },
+          pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) }
+        };
+        const messageStore = new Map([['group1@g.us:poll_partial_1', pollCreationMsg]]);
+        const context = {
+          activePolls: new Map([['poll_partial_1', pollState]]),
+          messageStore,
+          persistPolls: () => {}
+        };
+
+        try {
+          // Before 70% - 30m (t0 + 1785m): no warning yet
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_1', pollState, context, t0 + 1785 * 60 * 1000);
+          assert.equal(messagesSent.length, 0);
+          assert.equal(pollState.partialCourtReleasePending, undefined);
+
+          // At 70% - 30m (t0 + 1790m): sends 30-min warning
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_1', pollState, context, t0 + 1790 * 60 * 1000);
+          assert.equal(pollState.prebookedCourts.length, 1);
+          assert.ok(pollState.partialCourtReleasePending, 'Pending partial court timer should be active');
+          assert.equal(pollState.partialCourtReleasePending.expiresAt, t0 + 1820 * 60 * 1000);
+          const warn = messagesSent.find((m) => m.msg.text.includes('Court 1') && m.msg.text.includes('30 mins'));
+          assert.ok(warn, 'Should send 30-min warning for partially filled Court 1');
+
+          // At 70% mark (t0 + 1820m): timer expires -> cancels Court 1, records releasedAtVotesCount=1, keeps poll active
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_1', pollState, context, t0 + 1820 * 60 * 1000);
+          assert.deepEqual(cancelledIds, ['res-partial-1']);
+          assert.equal(pollState.prebookedCourts.length, 0);
+          assert.equal(pollState.status, 'active', 'Poll stays active so new votes can rebook');
+          assert.equal(pollState.releasedCourts[0].releasedAtVotesCount, 1);
+
+          // Leftover player still has vote (1 vote): incoming vote update with same 1 vote must NOT rebook!
+          await processPollVoteEvent(mockSock, { id: 'poll_partial_1', remoteJid: 'group1@g.us' }, [{
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter1@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 2')] },
+            senderTimestampMs: t0 + 1825 * 60 * 1000
+          }], context);
+          await new Promise((r) => setTimeout(r, 40));
+          assert.equal(bookCalls.length, 0, 'Must NOT rebook immediately while vote count did not increase');
+
+          // Now a 2nd player votes (1 -> 2 votes > releasedAtVotesCount 1): MUST trigger rebooking!
+          await processPollVoteEvent(mockSock, { id: 'poll_partial_1', remoteJid: 'group1@g.us' }, [{
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter2@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 3')] },
+            senderTimestampMs: t0 + 1830 * 60 * 1000
+          }], context);
+          await new Promise((r) => setTimeout(r, 60));
+          assert.equal(bookCalls.length, 1, 'Should rebook Court 1 when voting count increases above 1');
+          assert.equal(pollState.prebookedCourts.length, 1);
+          assert.equal(pollState.releasedCourts.length, 0);
+        } finally {
+          scvcc.bookCourt = origBookCourt;
+          scvcc.checkCourtAvailability = origCheckAvail;
+          scvcc.cancelCourtReservation = origCancel;
+        }
+      });
+
+      it('resets 30-min warning timer when a new vote arrives and avoids extending on unvote+revote', async () => {
+        const origCancel = scvcc.cancelCourtReservation;
+        const cancelledIds = [];
+        scvcc.cancelCourtReservation = async (id) => { cancelledIds.push(id); return { success: true }; };
+        const messagesSent = [];
+        const mockSock = { sendMessage: async (jid, msg) => { messagesSent.push({ jid, msg }); } };
+
+        const pollState = {
+          remoteJid: 'group1@g.us',
+          createdAt: new Date(t0).toISOString(),
+          playAt: new Date(playAt).toISOString(),
+          options: Array.from({ length: 4 }, (_, i) => `Player ${i + 1}`),
+          size: 4,
+          type: 'fixed',
+          status: 'active',
+          prebookedCourts: [{ court: 'Court 1', player: 'P1' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: 'res-reset-1' }],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          releasedCourts: [],
+          voteBuffer: new Map([
+            ['voter1@s.whatsapp.net', {
+              pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter1@s.whatsapp.net' },
+              vote: { selectedOptions: [makeOptHash('Player 1')] }
+            }]
+          ])
+        };
+        const messageStore = new Map([
+          ['group1@g.us:poll_partial_reset', { pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) } }]
+        ]);
+        const context = { messageStore, persistPolls: () => {} };
+
+        try {
+          // Warn at T0 + 1790m (70% - 30m) -> expires at T0 + 1820m
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1790 * 60 * 1000);
+          assert.equal(pollState.partialCourtReleasePending.expiresAt, t0 + 1820 * 60 * 1000);
+
+          // 2nd vote at T0 + 1810m -> resets timer by 30m to T0 + 1840m
+          pollState.voteBuffer.set('voter2@s.whatsapp.net', {
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter2@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 2')] }
+          });
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1810 * 60 * 1000);
+          assert.equal(pollState.partialCourtReleasePending.expiresAt, t0 + 1840 * 60 * 1000);
+          assert.equal(messagesSent.filter((m) => m.msg.text.includes('30 mins')).length, 2);
+
+          // At original 70% checkpoint (T0 + 1820m): still NOT cancelled!
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1820 * 60 * 1000);
+          assert.equal(pollState.prebookedCourts.length, 1);
+          assert.deepEqual(cancelledIds, []);
+
+          // Unvote (2->1) and revote (1->2) at T0 + 1830m must NOT extend timer past T0 + 1840m
+          pollState.voteBuffer.delete('voter2@s.whatsapp.net');
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1825 * 60 * 1000);
+          pollState.voteBuffer.set('voter2@s.whatsapp.net', {
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter2@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 2')] }
+          });
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1830 * 60 * 1000);
+          assert.equal(pollState.partialCourtReleasePending.expiresAt, t0 + 1840 * 60 * 1000);
+          assert.equal(pollState.prebookedCourts.length, 1);
+
+          // At T0 + 1840m: timer expires -> Court 1 cancelled with releasedAtVotesCount=2
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_reset', pollState, context, t0 + 1840 * 60 * 1000);
+          assert.deepEqual(cancelledIds, ['res-reset-1']);
+          assert.equal(pollState.prebookedCourts.length, 0);
+          assert.equal(pollState.releasedCourts[0].releasedAtVotesCount, 2);
+        } finally {
+          scvcc.cancelCourtReservation = origCancel;
+        }
+      });
+
+      it('skips partial court cancellation when at least 3 votes are received for that court, and guards multi-court rebooking at releasedAtVotesCount', async () => {
+        const origBookCourt = scvcc.bookCourt;
+        const origCheckAvail = scvcc.checkCourtAvailability;
+        const origCancel = scvcc.cancelCourtReservation;
+        const bookCalls = [];
+        const cancelledIds = [];
+
+        scvcc.checkCourtAvailability = async () => ({
+          slots: [{ time: '9:00pm', courts: [{ court: 'Court 2', status: 'available', availableMinutes: 90 }] }]
+        });
+        scvcc.bookCourt = async (params) => {
+          bookCalls.push(params);
+          return { success: true, court: 'Court 2', date: '10/20/2026', time: '9:00pm', reservationId: 'res-skip-2', players: params.players };
+        };
+        scvcc.cancelCourtReservation = async (id) => { cancelledIds.push(id); return { success: true }; };
+
+        const mockSock = { sendMessage: async () => {} };
+        const pollState = {
+          remoteJid: 'group1@g.us',
+          createdAt: new Date(t0).toISOString(),
+          playAt: new Date(playAt).toISOString(),
+          options: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+          size: 8,
+          type: 'fixed',
+          status: 'active',
+          prebookedCourts: [{ court: 'Court 1', player: 'P1' }, { court: 'Court 2', player: 'P2' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: 'res-c1' }, { court: 'Court 2', reservationId: 'res-c2' }],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          releasedCourts: [],
+          invalidSlotVotesNotified: [],
+          voteBuffer: new Map()
+        };
+        for (let i = 1; i <= 5; i++) {
+          pollState.voteBuffer.set(`voter${i}@s.whatsapp.net`, {
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
+            vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
+          });
+        }
+        const messageStore = new Map([
+          ['group1@g.us:poll_partial_skip', {
+            messageContextInfo: { messageSecret: Buffer.from('secret') },
+            pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) }
+          }]
+        ]);
+        const context = { activePolls: new Map([['poll_partial_skip', pollState]]), messageStore, persistPolls: () => {} };
+
+        try {
+          // 5 votes on 2 courts (1 on Court 2) -> warns at 70% - 30m
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_skip', pollState, context, t0 + 1790 * 60 * 1000);
+          assert.ok(pollState.partialCourtReleasePending);
+
+          // 2 more voters arrive (6th and 7th -> 3 votes on Court 2) -> skips cancellation cleanly!
+          for (let i = 6; i <= 7; i++) {
+            pollState.voteBuffer.set(`voter${i}@s.whatsapp.net`, {
+              pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
+              vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
+            });
+          }
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_skip', pollState, context, t0 + 1825 * 60 * 1000);
+          assert.equal(pollState.partialCourtReleasePending, null);
+          assert.equal(pollState.prebookedCourts.length, 2);
+          assert.deepEqual(cancelledIds, []);
+          assert.equal(pollState.courtReleasesDone.includes(70), true);
+        } finally {
+          scvcc.bookCourt = origBookCourt;
+          scvcc.checkCourtAvailability = origCheckAvail;
+          scvcc.cancelCourtReservation = origCancel;
+        }
+      });
+
+      it('does not immediately rebook released 2nd court while leftover 5th vote remains, and rebooks on 6th vote', async () => {
+        const origBookCourt = scvcc.bookCourt;
+        const origCheckAvail = scvcc.checkCourtAvailability;
+        const origCancel = scvcc.cancelCourtReservation;
+        const bookCalls = [];
+        const cancelledIds = [];
+
+        scvcc.checkCourtAvailability = async () => ({
+          slots: [{ time: '9:00pm', courts: [{ court: 'Court 2', status: 'available', availableMinutes: 90 }] }]
+        });
+        scvcc.bookCourt = async (params) => {
+          bookCalls.push(params);
+          return { success: true, court: 'Court 2', date: '10/20/2026', time: '9:00pm', reservationId: 'res-multi-rebook-2', players: params.players };
+        };
+        scvcc.cancelCourtReservation = async (id) => { cancelledIds.push(id); return { success: true }; };
+
+        const mockSock = { sendMessage: async () => {} };
+        const pollState = {
+          remoteJid: 'group1@g.us',
+          createdAt: new Date(t0).toISOString(),
+          playAt: new Date(playAt).toISOString(),
+          options: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+          size: 8,
+          type: 'fixed',
+          status: 'active',
+          prebookedCourts: [{ court: 'Court 1', player: 'P1', time: '9:00pm' }, { court: 'Court 2', player: 'P2', time: '9:00pm' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: 'res-m1', time: '9:00pm' }, { court: 'Court 2', reservationId: 'res-m2', time: '9:00pm' }],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          releasedCourts: [],
+          invalidSlotVotesNotified: [],
+          voteBuffer: new Map()
+        };
+        for (let i = 1; i <= 5; i++) {
+          pollState.voteBuffer.set(`voter${i}@s.whatsapp.net`, {
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: `voter${i}@s.whatsapp.net` },
+            vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
+          });
+        }
+        const messageStore = new Map([
+          ['group1@g.us:poll_partial_5v', {
+            messageContextInfo: { messageSecret: Buffer.from('secret') },
+            pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) }
+          }]
+        ]);
+        const context = { activePolls: new Map([['poll_partial_5v', pollState]]), messageStore, persistPolls: () => {} };
+
+        try {
+          // Warn at 70% - 30m and cancel Court 2 at 70% with 5 leftover votes
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_5v', pollState, context, t0 + 1790 * 60 * 1000);
+          await checkCourtReleasesForPoll(mockSock, 'poll_partial_5v', pollState, context, t0 + 1820 * 60 * 1000);
+          assert.deepEqual(cancelledIds, ['res-m2']);
+          assert.equal(pollState.prebookedCourts.length, 1);
+          assert.equal(pollState.releasedCourts[0].releasedAtVotesCount, 5);
+
+          // Vote update still at 5 total votes (even though 5 > bookedCapacity 4) must NOT rebook immediately
+          await processPollVoteEvent(mockSock, { id: 'poll_partial_5v', remoteJid: 'group1@g.us' }, [{
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter5@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 6')] },
+            senderTimestampMs: t0 + 1825 * 60 * 1000
+          }], context);
+          await new Promise((r) => setTimeout(r, 40));
+          assert.equal(bookCalls.length, 0, 'Must NOT rebook while total votes stays at 5');
+
+          // 6th voter joins (5 -> 6 > releasedAtVotesCount 5): MUST trigger rebooking of Court 2
+          await processPollVoteEvent(mockSock, { id: 'poll_partial_5v', remoteJid: 'group1@g.us' }, [{
+            pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter6@s.whatsapp.net' },
+            vote: { selectedOptions: [makeOptHash('Player 7')] },
+            senderTimestampMs: t0 + 1830 * 60 * 1000
+          }], context);
+          await new Promise((r) => setTimeout(r, 60));
+          assert.equal(bookCalls.length, 1, 'Should rebook Court 2 when votes increase to 6');
+          assert.equal(pollState.prebookedCourts.length, 2);
+          assert.equal(pollState.releasedCourts.length, 0);
+        } finally {
+          scvcc.bookCourt = origBookCourt;
+          scvcc.checkCourtAvailability = origCheckAvail;
+          scvcc.cancelCourtReservation = origCancel;
+        }
       });
     });
   });
