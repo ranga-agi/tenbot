@@ -1104,54 +1104,85 @@ describe('weather hourly infographic & poll integration', () => {
         playAt: '2026-12-01T19:00:00-08:00'
       }]]);
 
-      const nowMs = new Date('2026-12-01T15:00:00-08:00').getTime();
-      const r1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs, loadSystemFonts: false });
-      assert.equal(r1.alertsSent, 1);
-      assert.equal(persisted, 1);
+      const min = 60 * 1000;
+      const nowMs = new Date('2026-12-01T09:00:00-08:00').getTime();
+      const persistFn = () => { persisted += 1; };
+
+      // 1. Transient bad blip (< 15m debounce) does NOT fire when it clears before confirmation
+      const blip1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs, loadSystemFonts: false });
+      assert.equal(blip1.alertsSent, 0);
+      rainChancePlay = 10;
+      precipPlay = 0;
+      const blipReset = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 10 * min, loadSystemFonts: false });
+      assert.equal(blipReset.alertsSent, 0);
+
+      // 2. Sustained bad forecast (starts at +15m, confirmed at +30m) sends Alert #1
+      rainChancePlay = 45;
+      precipPlay = 0.02;
+      const r1Pending = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 15 * min, loadSystemFonts: false });
+      assert.equal(r1Pending.alertsSent, 0);
+      const r1Wait = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 25 * min, loadSystemFonts: false });
+      assert.equal(r1Wait.alertsSent, 0);
+      const r1Sent = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 30 * min, loadSystemFonts: false });
+      assert.equal(r1Sent.alertsSent, 1);
       assert.match(sentAlerts[0].payload.caption, /Match-Day Weather Alert/);
       assert.match(sentAlerts[0].payload.caption, /Rain risk/);
       assert.equal(sentAlerts[0].payload.image.slice(0, 4).toString('hex'), '89504e47');
+      assert.ok(persisted >= 1);
 
-      // Cooldown dedupes same severity within 6h
-      const r2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 30 * 60 * 1000, loadSystemFonts: false });
+      // 3. Cooldown dedupes same severity within 6h
+      const r2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 60 * min, loadSystemFonts: false });
       assert.equal(r2.alertsSent, 0);
 
-      // Escalation to severe rain after 90m fires once more
-      rainChancePlay = 75;
-      precipPlay = 0.08;
-      const r3 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs: nowMs + 90 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r3.alertsSent, 1);
-      assert.match(sentAlerts[1].payload.caption, /Rain likely/);
-
-      // Partial improvement (still 30% RAIN RISK) does NOT trigger all-clear
-      rainChancePlay = 30;
+      // 4. Hysteresis: 20% rain (verdict.tone='good' but >15% clear buffer) does NOT start or trigger all-clear
+      rainChancePlay = 20;
       precipPlay = 0;
-      const r4 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 130 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r4.alertsSent, 0);
+      const rHyst1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 155 * min, loadSystemFonts: false });
+      const rHyst2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 185 * min, loadSystemFonts: false });
+      assert.equal(rHyst1.alertsSent, 0);
+      assert.equal(rHyst2.alertsSent, 0);
 
-      // Full clear within 30m of previous alert (90m + 20m = 110m) is held by clearCooldownMs
+      // 5. Genuine clear (10% rain <= 15%, 0" precip) waits 20m clear debounce AND >=2h after alert before sending All-Clear
       rainChancePlay = 10;
       precipPlay = 0;
-      const r5 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 110 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r5.alertsSent, 0);
-
-      // Full clear after 30m (90m + 35m = 125m) sends Weather Cleared notification + PNG
-      const r6 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: () => { persisted += 1; } }, { nowMs: nowMs + 125 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r6.alertsSent, 1);
-      assert.equal(persisted, 3);
-      assert.match(sentAlerts[2].payload.caption, /Weather Cleared — Good to Play!/);
-      assert.equal(sentAlerts[2].payload.image.slice(0, 4).toString('hex'), '89504e47');
+      const rClearStart = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 190 * min, loadSystemFonts: false });
+      assert.equal(rClearStart.alertsSent, 0);
+      const rClearWait = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 205 * min, loadSystemFonts: false });
+      assert.equal(rClearWait.alertsSent, 0);
+      const rClearSent = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 210 * min, loadSystemFonts: false });
+      assert.equal(rClearSent.alertsSent, 1);
+      assert.match(sentAlerts[1].payload.caption, /Weather Cleared — Good to Play!/);
+      assert.equal(sentAlerts[1].payload.image.slice(0, 4).toString('hex'), '89504e47');
 
       // Subsequent sweep while still clear does NOT re-send all-clear
-      const r7 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 135 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r7.alertsSent, 0);
+      const rClearRepeat = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 240 * min, loadSystemFonts: false });
+      assert.equal(rClearRepeat.alertsSent, 0);
 
-      // If rain returns >60m after all-clear (125m + 65m = 190m, still >30m before 7pm), alert fires again
-      rainChancePlay = 60;
-      precipPlay = 0.06;
-      const r8 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 190 * 60 * 1000, loadSystemFonts: false });
-      assert.equal(r8.alertsSent, 1);
-      assert.match(sentAlerts[3].payload.caption, /Rain likely/);
+      // 6. Mild warning (rank 1) within 4h of all-clear is blocked by reAlertAfterClearCooldownMs
+      rainChancePlay = 45;
+      precipPlay = 0.02;
+      const rMild1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 340 * min, loadSystemFonts: false });
+      const rMild2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 360 * min, loadSystemFonts: false });
+      assert.equal(rMild1.alertsSent, 0);
+      assert.equal(rMild2.alertsSent, 0);
+
+      // 7. Severe rain (>=2h after all-clear) confirms after 15m debounce and sends Alert #2
+      rainChancePlay = 75;
+      precipPlay = 0.08;
+      const rSevereStart = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 365 * min, loadSystemFonts: false });
+      assert.equal(rSevereStart.alertsSent, 0);
+      const rSevereSent = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls, persistPolls: persistFn }, { nowMs: nowMs + 380 * min, loadSystemFonts: false });
+      assert.equal(rSevereSent.alertsSent, 1);
+      assert.match(sentAlerts[2].payload.caption, /Rain likely/);
+
+      // 8. Caps: max 1 all-clear and max 2 alerts per poll window (prevents bad<->good ping-pong)
+      rainChancePlay = 5;
+      precipPlay = 0;
+      const rSecondClear1 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 510 * min, loadSystemFonts: false });
+      const rSecondClear2 = await weather.checkAndSendPollWeatherAlerts(alertSock, { activePolls }, { nowMs: nowMs + 535 * min, loadSystemFonts: false });
+      assert.equal(rSecondClear1.alertsSent, 0);
+      assert.equal(rSecondClear2.alertsSent, 0);
+      assert.equal(sentAlerts.length, 3);
 
       // Clear poll that never received an alert sends nothing
       const cleanPolls = new Map([['poll_clean_1', {
@@ -1171,6 +1202,37 @@ describe('weather hourly infographic & poll integration', () => {
       else if (fs.existsSync(courtsConfig.COURTS_FILE)) fs.unlinkSync(courtsConfig.COURTS_FILE);
       courtsConfig.reloadConfig();
     }
+  });
+
+  it('enforces higher-impact alert triggers and clear hysteresis thresholds', () => {
+    // Minor dew risk and 16 mph wind do NOT trigger proactive alerts
+    assert.equal(weather.evaluatePollWeatherAlertReasons({
+      summary: { maxRainChance: 10, totalPrecipIn: 0, maxAqi: 30, wetCourtRisk: false, dewRisk: true, minDewSpread: 2.5, maxWindMph: 16, maxGustMph: 24, maxTemp: 75 }
+    }).severityRank, 0);
+    // 35% rain does not alert; 40% alerts; 20 mph wind alerts
+    assert.equal(weather.evaluatePollWeatherAlertReasons({
+      summary: { maxRainChance: 35, totalPrecipIn: 0, maxAqi: 30, wetCourtRisk: false, dewRisk: false, maxWindMph: 10, maxGustMph: 15, maxTemp: 75 }
+    }).severityRank, 0);
+    assert.equal(weather.evaluatePollWeatherAlertReasons({
+      summary: { maxRainChance: 40, totalPrecipIn: 0, maxAqi: 30, wetCourtRisk: false, dewRisk: false, maxWindMph: 10, maxGustMph: 15, maxTemp: 75 }
+    }).severityRank, 1);
+    assert.equal(weather.evaluatePollWeatherAlertReasons({
+      summary: { maxRainChance: 5, totalPrecipIn: 0, maxAqi: 30, wetCourtRisk: false, dewRisk: false, maxWindMph: 20, maxGustMph: 24, maxTemp: 75 }
+    }).severityRank, 1);
+
+    // Clear hysteresis: requires verdict.tone='good' AND comfortable buffers (<=15% rain, <=12 mph wind, <=80 AQI)
+    assert.equal(weather.canClearPollWeatherAlert({
+      verdict: { tone: 'good' },
+      summary: { maxRainChance: 20, totalPrecipIn: 0, maxWindMph: 8, maxGustMph: 14, maxAqi: 40, maxTemp: 70, wetCourtRisk: false, dewRisk: false }
+    }), false);
+    assert.equal(weather.canClearPollWeatherAlert({
+      verdict: { tone: 'good' },
+      summary: { maxRainChance: 10, totalPrecipIn: 0, maxWindMph: 14, maxGustMph: 18, maxAqi: 40, maxTemp: 70, wetCourtRisk: false, dewRisk: false }
+    }), false);
+    assert.equal(weather.canClearPollWeatherAlert({
+      verdict: { tone: 'good' },
+      summary: { maxRainChance: 10, totalPrecipIn: 0, maxWindMph: 10, maxGustMph: 16, maxAqi: 40, maxTemp: 70, wetCourtRisk: false, dewRisk: false }
+    }), true);
   });
 
   it('supports lat/long coordinates in parseLatLon, parseWeatherQuery, getForecast, courtsConfig, and !weather', async () => {
