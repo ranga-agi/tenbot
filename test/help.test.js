@@ -184,7 +184,7 @@ describe('help', () => {
       assert.equal(overview.includes('!suspendcert'), false);
 
       // No --group options inside group chat
-      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds']) {
+      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds', 'leaderboard']) {
         const topicHelp = helpText(topic, caps);
         assert.equal(topicHelp.includes('--group='), false, `Topic "${topic}" should not advertise --group inside group chat`);
       }
