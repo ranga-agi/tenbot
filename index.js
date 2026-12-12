@@ -103,11 +103,9 @@ const {
   groupCommands,
   courtCommands,
   playerCommands,
-  recurringCommands,
   pollCommands,
   lineupCommands,
-  extractQuotedContext,
-  extractMessageContextInfo
+  extractQuotedContext
 } = require('./lib/commands');
 
 const { nameFor } = playerCommands;
@@ -786,36 +784,6 @@ async function getResponse(sock, rawText, chatId, sender, msg, contextOverride =
       return null;
     }
   }
-
-  // Direct recurring poll phrase
-  const directRecurringParsed = recurringPollsModule.parseRecurringPollText(normalizedPromptText);
-  if (directRecurringParsed) {
-    const senderJid = msg?.key?.participant || msg?.key?.remoteJid;
-    return await recurringCommands.handleRecurringCommand(sock, normalizedPromptText, chatId, sender, senderJid, {
-      ...context,
-      cancelOrDeletePoll: (s, rJid, pId, opts) => pollCommands.cancelOrDeletePoll(s, rJid, pId, context, opts),
-      createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context)
-    });
-  }
-
-  // Direct poll creation phrase
-  const directPollParsed = pollCommands.parsePollCreationText(normalizedPromptText);
-  if (directPollParsed) {
-    return await pollCommands.handleDirectPollCreation(sock, chatId, sender, msg, directPollParsed, { isCommand: false }, context);
-  }
-
-  // Free-form score report
-  const mentionedJids = extractMessageContextInfo(msg)?.mentionedJid || [];
-  const freeformSenderJid = msg?.key?.participant || msg?.key?.remoteJid || null;
-  const freeformScore = playerCommands.handleFreeformScore(
-    [text, stripLeadingTrigger(text), promptText],
-    chatId,
-    sender,
-    activePolls,
-    null,
-    { senderJid: freeformSenderJid, mentionedJids }
-  );
-  if (freeformScore) return freeformScore;
 
   // LLM fallback
   try {

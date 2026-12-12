@@ -8,6 +8,9 @@ const pollPinning = require('../lib/pollPinning');
 const pollCommands = require('../lib/commands/poll');
 const recurringPollsModule = require('../lib/recurringPolls');
 const groupsConfig = require('../lib/groupsConfig');
+const anthropic = require('../lib/anthropic');
+const llmRateLimit = require('../lib/llmRateLimit');
+const { getResponse } = require('../index');
 
 function createMockWsSock({
   ackMode = 'auto', // 'auto' | 'fast' | 'error' | 'timeout' | 'close'
@@ -22,6 +25,7 @@ function createMockWsSock({
   ws.isClosing = false;
 
   const events = [];
+  const sent = [];
   let activeSends = 0;
   let maxConcurrentSends = 0;
   let counter = 0;
@@ -29,6 +33,7 @@ function createMockWsSock({
   const sock = {
     ws,
     events,
+    sent,
     user: { id: 'bot@s.whatsapp.net', lid: 'bot@lid' },
     getMaxConcurrentSends: () => maxConcurrentSends,
     async sendMessage(jid, content, options = {}) {
@@ -91,6 +96,7 @@ function createMockWsSock({
             }
           : content
       };
+      sent.push({ jid, content, options, sent: sentObj });
       if (typeof onSendComplete === 'function') {
         onSendComplete({ jid, content, sent: sentObj });
       }
@@ -587,6 +593,397 @@ describe('WhatsApp Socket Reliability & Poll Separation', () => {
       assert.ok(deleteStart.at - unpinEnd.at >= 15, `Expected unpin->delete gap, got ${deleteStart.at - unpinEnd.at}ms`);
       assert.ok(pollStart.at - deleteEnd.at >= 25, `Expected delete->poll gap, got ${pollStart.at - deleteEnd.at}ms`);
       assert.ok(pinStart.at - pollEnd.at >= 25, `Expected poll->pin gap, got ${pinStart.at - pollEnd.at}ms`);
+    });
+  });
+
+  describe("Poll option minimum (>= 2) and natural-language routing regressions", () => {
+    const groupJid = groupsConfig.getGroupJid("Bot-testing") || "120363000000000001@g.us";
+
+    it("lets conditional and court-check natural-language prompts fall through to Claude", () => {
+      assert.equal(
+        pollCommands.parsePollCreationText("check if there is court tomorrow at 8:30am and create a poll for one doubles if there is one"),
+        null
+      );
+      assert.equal(
+        pollCommands.parsePollCreationText("see if courts are open tomorrow 9am and create a poll if available"),
+        null
+      );
+      assert.equal(
+        pollCommands.parsePollCreationText("create a poll for 4 tomorrow 9am if a court is free"),
+        null
+      );
+      assert.equal(
+        pollCommands.parsePollCreationText("should we create a poll for tomorrow 8:30am?"),
+        null
+      );
+    });
+
+    it("parses N doubles and N singles cleanly in parsePollCreationText and parseRecurringPollText", () => {
+      const p1 = pollCommands.parsePollCreationText("create a poll for one doubles tomorrow 8:30am");
+      assert.ok(p1);
+      assert.equal(p1.size, 4);
+
+      const p2 = pollCommands.parsePollCreationText("!poll 2 doubles tomorrow 8:30am");
+      assert.ok(p2);
+      assert.equal(p2.size, 8);
+
+      const p3 = pollCommands.parsePollCreationText("!poll one singles tomorrow 9am");
+      assert.ok(p3);
+      assert.equal(p3.size, 2);
+
+      const rec = recurringPollsModule.parseRecurringPollText("!recurringpoll one doubles 8:30am mon post at 7am");
+      assert.ok(rec);
+      assert.equal(rec.size, 4);
+    });
+
+    it("rejects size=1 for fixed-spot match polls without sending or persisting a 1-option poll", async () => {
+      const sock = createMockWsSock({ ackMode: "auto" });
+      const ctx = createContext();
+
+      const res = await pollCommands.createMatchPoll(
+        sock,
+        groupJid,
+        1,
+        "tomorrow 8:30am",
+        "tomorrow",
+        "8:30am",
+        "Rahul",
+        "rahul@s.whatsapp.net",
+        true,
+        null,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        ctx
+      );
+
+      assert.ok(res.err);
+      assert.match(res.err, /at least 2 players/i);
+      assert.equal(sock.sent.length, 0);
+      assert.equal(ctx.activePolls.size, 0);
+    });
+
+    it("pads 1-slot singles poll (size=2 with creator) to 2 WhatsApp options and ignores No / Can't play votes", async () => {
+      const crypto = require("crypto");
+      const hashOpt = (s) => crypto.createHash("sha256").update(s).digest();
+      const sock = createMockWsSock({ ackMode: "auto" });
+      const ctx = createContext();
+
+      const res = await pollCommands.createMatchPoll(
+        sock,
+        groupJid,
+        2,
+        "tomorrow 9am",
+        "tomorrow",
+        "9am",
+        "Rahul",
+        "rahul@s.whatsapp.net",
+        true,
+        null,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        { lineupGeneration: "none", pin: false },
+        ctx
+      );
+
+      assert.equal(res.err, null);
+      const sentPoll = sock.sent.find((s) => s.content?.poll);
+      assert.ok(sentPoll);
+      assert.equal(sentPoll.content.poll.values.length, 2);
+      assert.deepEqual(sentPoll.content.poll.values, ["Player 2", "No / Can't play"]);
+
+      const pollState = ctx.activePolls.get(res.pollId);
+      assert.ok(pollState);
+
+      // Suppose Bob votes "No / Can't play" first: should NOT fill slot 2
+      await pollCommands.processPollVoteEvent(
+        sock,
+        { id: res.pollId, remoteJid: groupJid },
+        [{ pollUpdateMessageKey: { participant: "bob@s.whatsapp.net" }, vote: { selectedOptions: [hashOpt("No / Can't play")] }, senderTimestampMs: 1000 }],
+        ctx
+      );
+      assert.equal(pollState.status, "active");
+
+      const aggAfterNo = [
+        { name: "Player 2", voters: [] },
+        { name: "No / Can't play", voters: ["bob@s.whatsapp.net"] }
+      ];
+      const rosterAfterNo = pollCommands.resolveFixedPollRoster(pollState, aggAfterNo);
+      assert.equal(rosterAfterNo.filledCount, 1);
+      assert.equal(rosterAfterNo.totalSlotsCount, 2);
+      assert.equal(rosterAfterNo.isAllFilled, false);
+      assert.deepEqual(rosterAfterNo.players, ["Rahul"]);
+
+      // Now Alice votes "Player 2": should fill 2/2 cleanly
+      await pollCommands.processPollVoteEvent(
+        sock,
+        { id: res.pollId, remoteJid: groupJid },
+        [{ pollUpdateMessageKey: { participant: "alice@s.whatsapp.net" }, vote: { selectedOptions: [hashOpt("Player 2")] }, senderTimestampMs: 2000 }],
+        ctx
+      );
+      assert.equal(pollState.status, "filled");
+      assert.equal(pollState.lastPlayers.length, 2);
+    });
+
+    it("pads 1-slot Part 1 in maxOptionsPerPoll=2 doubles poll while keeping totalSlotsCount=4", async () => {
+      const sock = createMockWsSock({ ackMode: "auto" });
+      const ctx = createContext();
+
+      const res = await pollCommands.createMatchPoll(
+        sock,
+        groupJid,
+        4,
+        "tomorrow 8am",
+        "tomorrow",
+        "8am",
+        "Rahul",
+        "rahul@s.whatsapp.net",
+        true,
+        null,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        { maxOptionsPerPoll: 2, lineupGeneration: "none", pin: false },
+        ctx
+      );
+
+      assert.equal(res.err, null);
+      const pollMsgs = sock.sent.filter((s) => s.content?.poll);
+      assert.equal(pollMsgs.length, 2);
+      assert.deepEqual(pollMsgs[0].content.poll.values, ["Player 2", "No / Can't play"]);
+      assert.deepEqual(pollMsgs[1].content.poll.values, ["Player 3", "Player 4"]);
+
+      const [part1State, part2State] = [...ctx.activePolls.values()];
+      assert.ok(part1State);
+      assert.ok(part2State);
+      const roster1 = pollCommands.resolveFixedPollRoster(part1State, []);
+      const roster2 = pollCommands.resolveFixedPollRoster(part2State, []);
+      assert.equal(roster1.totalSlotsCount, 2);
+      assert.equal(roster2.totalSlotsCount, 2);
+      assert.deepEqual(roster1.players, ["Rahul"]);
+    });
+
+    it("routes all @tenbot natural-language poll & recurring-poll requests to Claude while keeping !commands direct", async () => {
+      const origCallMessages = anthropic.callAnthropicMessages;
+      const sock = createMockWsSock({ ackMode: "auto" });
+      const ctx = createContext();
+      const promptsSeen = [];
+      try {
+        llmRateLimit.resetDailyUsage();
+        anthropic.callAnthropicMessages = async ({ messages }) => {
+          const last = messages[messages.length - 1]?.content || "";
+          promptsSeen.push(last);
+          return {
+            content: [{ type: "text", text: "LLM handled" }],
+            usage: { input_tokens: 10, output_tokens: 5 }
+          };
+        };
+
+        const makeMsg = (id) => ({ key: { remoteJid: groupJid, id, participant: "rahul@s.whatsapp.net" } });
+
+        const r1 = await getResponse(
+          sock,
+          "@tenbot check if there is court tomorrow at 8:30am and create a poll for one doubles if there is one",
+          groupJid,
+          "Rahul",
+          makeMsg("m_cond"),
+          ctx
+        );
+        const r2 = await getResponse(
+          sock,
+          "@tenbot create a poll for 4 tomorrow 7pm",
+          groupJid,
+          "Rahul",
+          makeMsg("m_direct_nl"),
+          ctx
+        );
+        const r3 = await getResponse(
+          sock,
+          "@tenbot create a recurring poll for 4 every Monday at 8am",
+          groupJid,
+          "Rahul",
+          makeMsg("m_rec_nl"),
+          ctx
+        );
+
+        assert.equal(r1, "LLM handled");
+        assert.equal(r2, "LLM handled");
+        assert.equal(r3, "LLM handled");
+        assert.equal(promptsSeen.length, 3);
+        assert.equal(sock.sent.filter((s) => s.content?.poll).length, 0);
+
+        // Free-form court cancellation & score reports addressed to @tenbot also route through Claude
+        const r4 = await getResponse(
+          sock,
+          "@tenbot cancel court reservation 194617",
+          groupJid,
+          "Rahul",
+          makeMsg("m_cancel_nl"),
+          ctx
+        );
+        const r5 = await getResponse(
+          sock,
+          "@tenbot delete booking 194617",
+          groupJid,
+          "Rahul",
+          makeMsg("m_delete_nl"),
+          ctx
+        );
+        ctx.activePolls.set("p_score_roster", {
+          remoteJid: groupJid,
+          status: "filled",
+          lastPlayers: ["Rahul", "Alice", "Bob", "Carol"]
+        });
+        const r6 = await getResponse(
+          sock,
+          "@tenbot Rahul & Alice beat Bob & Carol 6-4 6-3",
+          groupJid,
+          "Rahul",
+          makeMsg("m_score_nl"),
+          ctx
+        );
+        ctx.activePolls.delete("p_score_roster");
+
+        assert.equal(r4, "LLM handled");
+        assert.equal(r5, "LLM handled");
+        assert.equal(r6, "LLM handled");
+        assert.equal(promptsSeen.length, 6);
+
+        // Explicit !commands (even with @tenbot prefix) still bypass LLM cleanly
+        const rCmd = await getResponse(
+          sock,
+          "@tenbot !poll 2 doubles tomorrow 8:30am --no-matchups",
+          groupJid,
+          "Rahul",
+          makeMsg("m_cmd"),
+          ctx
+        );
+        assert.equal(promptsSeen.length, 6);
+        assert.equal(sock.sent.filter((s) => s.content?.poll).length, 1);
+        assert.equal(ctx.activePolls.size, 1);
+        const created = [...ctx.activePolls.values()][0];
+        assert.equal(created.size, 8);
+        assert.equal(rCmd, "");
+      } finally {
+        anthropic.callAnthropicMessages = origCallMessages;
+      }
+    });
+
+    it("does not run court-cancellation LLM detection on unaddressed messages without @tenbot", async () => {
+      const { routeCommand, lineupCommands } = require("../lib/commands");
+      const origIsConfigured = anthropic.isAnthropicConfigured;
+      const origCallMessages = anthropic.callAnthropicMessages;
+      const origCallJson = anthropic.callAnthropicJson;
+      const origCheckCancel = lineupCommands.checkCourtCancellationWithLLM;
+      const origParseLineup = lineupCommands.parseLineupWithLLM;
+      const sock = createMockWsSock({ ackMode: "auto" });
+      const ctx = createContext();
+      let messagesCalls = 0;
+      let jsonCalls = 0;
+      let cancelCheckCalls = 0;
+      try {
+        llmRateLimit.resetDailyUsage();
+        anthropic.isAnthropicConfigured = () => true;
+        anthropic.callAnthropicMessages = async () => {
+          messagesCalls += 1;
+          return { content: [{ type: "text", text: "LLM handled" }], usage: { input_tokens: 10, output_tokens: 5 } };
+        };
+        anthropic.callAnthropicJson = async () => {
+          jsonCalls += 1;
+          return { isCourtCancelled: true, pollId: "p_active", reason: "cancelled" };
+        };
+        lineupCommands.checkCourtCancellationWithLLM = async (...args) => {
+          cancelCheckCalls += 1;
+          return origCheckCancel(...args);
+        };
+        lineupCommands.parseLineupWithLLM = async () => null;
+
+        ctx.activePolls.set("p_active", {
+          remoteJid: groupJid,
+          status: "active",
+          name: "Tomorrow 8:30am",
+          when: "Tomorrow 8:30am"
+        });
+
+        const msg = { key: { remoteJid: groupJid, id: "m_unaddr_cancel", participant: "rahul@s.whatsapp.net" } };
+        const routeRes = await routeCommand(
+          sock,
+          "Cancelled the court for tomorrow 8:30am",
+          groupJid,
+          "Rahul",
+          msg,
+          ctx
+        );
+        assert.equal(routeRes, null);
+        assert.equal(cancelCheckCalls, 0);
+        assert.equal(jsonCalls, 0);
+        assert.equal(ctx.activePolls.get("p_active").status, "active");
+
+        const unaddressedRes = await getResponse(
+          sock,
+          "Cancelled the court for tomorrow 8:30am",
+          groupJid,
+          "Rahul",
+          msg,
+          ctx
+        );
+
+        assert.equal(unaddressedRes, null);
+        assert.equal(cancelCheckCalls, 0);
+        assert.equal(jsonCalls, 0);
+        assert.equal(messagesCalls, 0);
+        assert.equal(ctx.activePolls.get("p_active").status, "active");
+        assert.equal(sock.sent.filter((s) => s.content?.react).length, 0);
+
+        const addressedRes = await getResponse(
+          sock,
+          "@tenbot Cancelled the court for tomorrow 8:30am",
+          groupJid,
+          "Rahul",
+          { key: { remoteJid: groupJid, id: "m_addr_cancel", participant: "rahul@s.whatsapp.net" } },
+          ctx
+        );
+        assert.equal(addressedRes, "LLM handled");
+        assert.equal(cancelCheckCalls, 0);
+        assert.equal(messagesCalls, 1);
+      } finally {
+        anthropic.isAnthropicConfigured = origIsConfigured;
+        anthropic.callAnthropicMessages = origCallMessages;
+        anthropic.callAnthropicJson = origCallJson;
+        lineupCommands.checkCourtCancellationWithLLM = origCheckCancel;
+        lineupCommands.parseLineupWithLLM = origParseLineup;
+      }
     });
   });
 });
