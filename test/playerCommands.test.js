@@ -218,6 +218,66 @@ describe('playerCommands', () => {
       assert.match(res, /Both sides need the same number of players/);
       assert.match(res, /No scores were recorded/);
     });
+
+    it('should parse "!score A/B vs C/D : 6-2" and resolve players cleanly without leaking punctuation', () => {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { DATA_DIR } = require('../lib/paths');
+      const GROUP_ID = '120363403838804992@g.us';
+      const scoreFile = stats.getScoresFilePath(GROUP_ID);
+      const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+
+      const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+      const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+      const origGroupNamesRaw = groupNamesFile && fs.existsSync(groupNamesFile) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+
+      try {
+        if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        namesStore.setName('101@lid', 'A');
+        namesStore.setName('102@lid', 'B');
+        namesStore.setName('103@lid', 'C');
+        namesStore.setName('104@lid', 'D');
+        namesStore.setGroupMembers(GROUP_ID, [
+          { lid: '101@lid' },
+          { lid: '102@lid' },
+          { lid: '103@lid' },
+          { lid: '104@lid' }
+        ]);
+
+        const res = handleScoreCommand('!score A/B vs C/D : 6-2', GROUP_ID);
+        assert.match(res, /Recorded: A & B vs C & D \(6-2\)/);
+
+        const saved = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+        assert.equal(saved.length, 1);
+        assert.deepEqual(saved[0].winners, ['101@lid', '102@lid']);
+        assert.deepEqual(saved[0].losers, ['103@lid', '104@lid']);
+        assert.deepEqual(saved[0].sets, [[6, 2]]);
+        assert.equal(saved[0].loser, 'C & D');
+
+        const batchRes = handleScoreCommand(
+          '!score Court 1: A/B vs C/D : 6-4\nCourt 2: @101/@102 beat @103/@104 - 6-3',
+          GROUP_ID,
+          { mentionedJids: ['101@lid', '102@lid', '103@lid', '104@lid'] }
+        );
+        assert.match(batchRes, /Recorded 2 match scores:/);
+        assert.match(batchRes, /1\. A & B vs C & D \(6-4\)/);
+        assert.match(batchRes, /2\. A & B vs C & D \(6-3\)/);
+      } finally {
+        if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        if (origGroupNamesRaw !== null && groupNamesFile) fs.writeFileSync(groupNamesFile, origGroupNamesRaw);
+        else if (groupNamesFile && fs.existsSync(groupNamesFile)) fs.unlinkSync(groupNamesFile);
+        if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+        else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsRaw !== null) ratings.save(JSON.parse(origRatingsRaw));
+        else if (fs.existsSync(RATINGS_FILE)) {
+          fs.unlinkSync(RATINGS_FILE);
+          ratings.save({ players: {} });
+        }
+      }
+    });
   });
 
   describe('splitScoreCommandEntries', () => {
@@ -361,6 +421,51 @@ describe('playerCommands', () => {
       });
     });
 
+    it('should parse scores preceded by colon, equals, or spaced dash separators', () => {
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D : 6-2'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D: 6-2 6-4'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2], [6, 4]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D:6-2'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D:(6-2, 6-4)'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2], [6, 4]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B beat C/D - 6-2'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D : 6:2'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2]],
+        format: 'vs'
+      });
+      assert.deepEqual(parseMatchResultExpression('A/B vs C/D 6:2'), {
+        winners: ['A', 'B'],
+        losers: ['C', 'D'],
+        sets: [[6, 2]],
+        format: 'vs'
+      });
+    });
+
     it('should preserve a registered hyphenated player name in chat when matched as a single player', () => {
       const origFind = namesStore.findIdByNameOrAlias;
       namesStore.findIdByNameOrAlias = (name) => {
@@ -415,6 +520,17 @@ describe('playerCommands', () => {
         assert.deepEqual(updates[1].upd.winners, ['Mike', 'Sara']);
         assert.deepEqual(updates[1].upd.losers, ['John', 'Alex']);
         assert.deepEqual(updates[1].upd.sets, [[6, 4], [7, 5]]);
+
+        const resColonFull = await handleEditScore(sock, '120363@g.us', 'alice@s.whatsapp.net', 'Alice', '#1 A/B vs C/D : 7-5');
+        assert.match(resColonFull, /Updated match score/);
+        assert.deepEqual(updates[2].upd.winners, ['A', 'B']);
+        assert.deepEqual(updates[2].upd.losers, ['C', 'D']);
+        assert.deepEqual(updates[2].upd.sets, [[7, 5]]);
+
+        const resColonScoreOnly = await handleEditScore(sock, '120363@g.us', 'alice@s.whatsapp.net', 'Alice', '#1 : 6-2');
+        assert.match(resColonScoreOnly, /Updated match score/);
+        assert.deepEqual(updates[3].upd.sets, [[6, 2]]);
+        assert.equal(updates[3].upd.score, '6-2');
       } finally {
         stats.findMatchByIdOrIndex = origFindMatch;
         stats.updateMatch = origUpdateMatch;

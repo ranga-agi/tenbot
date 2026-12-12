@@ -111,6 +111,30 @@ describe('scoreReport', () => {
     assert.deepEqual(knownHyphenatedPlayer.winners, ['Mary-Jane']);
     assert.deepEqual(knownHyphenatedPlayer.losers, ['Bob']);
     assert.deepEqual(knownHyphenatedPlayer.sets, [[6, 4], [7, 5]]);
+
+    const colonReport = parseScoreReport('Mike/Sara vs John/Alex : 6-2', dummyOptions);
+    assert.ok(colonReport);
+    assert.deepEqual(colonReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(colonReport.losers, ['John', 'Alex']);
+    assert.deepEqual(colonReport.sets, [[6, 2]]);
+
+    const compactColonReport = parseScoreReport('Mike/Sara vs John/Alex:(6-4, 7-5)', dummyOptions);
+    assert.ok(compactColonReport);
+    assert.deepEqual(compactColonReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(compactColonReport.losers, ['John', 'Alex']);
+    assert.deepEqual(compactColonReport.sets, [[6, 4], [7, 5]]);
+
+    const spacedDashReport = parseScoreReport('Mike/Sara beat John/Alex - 6-2', dummyOptions);
+    assert.ok(spacedDashReport);
+    assert.deepEqual(spacedDashReport.winners, ['Mike', 'Sara']);
+    assert.deepEqual(spacedDashReport.losers, ['John', 'Alex']);
+    assert.deepEqual(spacedDashReport.sets, [[6, 2]]);
+
+    const hyphenatedNoScore = parseScoreReport('Alice beat Mary-Jane', dummyOptions);
+    assert.ok(hyphenatedNoScore);
+    assert.deepEqual(hyphenatedNoScore.winners, ['Alice']);
+    assert.deepEqual(hyphenatedNoScore.losers, ['Mary-Jane']);
+    assert.deepEqual(hyphenatedNoScore.sets, [DEFAULT_SET]);
   });
 
   it('should return null for "A vs B" when no score is given', () => {
