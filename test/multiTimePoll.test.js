@@ -509,7 +509,7 @@ describe('Multi-Time Poll Feature', () => {
       const mockSock = {
         user: { id: 'bot@s.whatsapp.net' },
         sendMessage: async (jid, content) => {
-          if (content.text) sentTexts.push(content.text);
+          if (content.text || content.caption) sentTexts.push(content.text || content.caption);
           return {
             key: { remoteJid: jid, id: 'mt_poll_vote_1', fromMe: true },
             message: {
@@ -589,7 +589,7 @@ describe('Multi-Time Poll Feature', () => {
 
       // Should have sent an excess warning for Eve on 8:00am AND generated matchups for 8:00am
       assert.ok(sentTexts.some((t) => t.includes('already full') && t.includes('8 AM')));
-      assert.ok(sentTexts.some((t) => t.includes('8 AM') && t.includes('Set 1')));
+      assert.ok(sentTexts.some((t) => t.includes('8 AM') && /Matchups|Set 1/i.test(t)));
       assert.equal(pollState.timeSlots[0].status, 'resolved');
       assert.equal(pollState.timeSlots[1].status, 'active');
 
@@ -624,7 +624,7 @@ describe('Multi-Time Poll Feature', () => {
       const mockSock = {
         user: { id: 'bot@s.whatsapp.net' },
         sendMessage: async (jid, content) => {
-          if (content.text) sentTexts.push(content.text);
+          if (content.text || content.caption) sentTexts.push(content.text || content.caption);
           return {
             key: { remoteJid: jid, id: 'mt_poll_deadline', fromMe: true },
             message: {
@@ -701,7 +701,7 @@ describe('Multi-Time Poll Feature', () => {
       const resIds = await checkPendingLineupGenerations(mockSock, context, slot0PlayAtMs - 20 * 60 * 1000);
       assert.ok(resIds.includes('mt_poll_deadline'));
       assert.equal(pollState.timeSlots[0].status, 'resolved');
-      assert.ok(sentTexts.some((t) => t.includes('8 AM') && t.includes('Set 1')));
+      assert.ok(sentTexts.some((t) => t.includes('8 AM') && /Matchups|Set 1/i.test(t)));
     });
   });
 
@@ -1099,8 +1099,8 @@ describe('Multi-Time Poll Feature', () => {
           context
         );
         assert.equal(matchupsMsg, null);
-        const sentMatchupTexts = sentPayloads.slice(payloadCountBeforeMatchups).map((p) => p.text || '');
-        assert.ok(sentMatchupTexts.some((t) => t.includes('8:30 AM+') && t.includes('Set 1')));
+        const sentMatchupTexts = sentPayloads.slice(payloadCountBeforeMatchups).map((p) => p.caption || p.text || '');
+        assert.ok(sentMatchupTexts.some((t) => t.includes('8:30 AM+') && /Matchups|Set 1/i.test(t)));
 
         // Reset slot status for releasecourt + modifyPollInstance checks
         state.timeSlots[0].status = 'active';

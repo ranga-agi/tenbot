@@ -9,6 +9,10 @@ const {
   load,
   save,
   pairKey,
+  getBallDutyStats,
+  assignBallDutyForSchedule,
+  reassignBallDuty,
+  formatBallDutyReport,
   HISTORY_FILE
 } = require('../lib/pairHistory');
 const {
@@ -287,6 +291,147 @@ describe('pairHistory', () => {
       // Check group isolation
       const otherGroupWeights = getPairWeights(now, 'other_group@g.us');
       assert.equal(otherGroupWeights.partner.has(abKey), false, 'Should not leak to other group');
+    });
+  });
+
+  describe('Ball Duty tracking & 30-day fair distribution inside pair-history.json', () => {
+    it('stores ballDuty in pair-history.json, avoids repeat duty within 30 days, and does not double-count on rematch', () => {
+      const chatId = 'test_ball_duty_fair@g.us';
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      groupsConfig.getScoresRetentionMonths = () => 1;
+
+      try {
+        save({ draws: [] });
+        const baseNow = new Date('2026-12-10T18:00:00Z').getTime();
+        const players = ['Alice', 'Bob', 'Charlie', 'Dave'];
+
+        const makeDoublesSchedule = () => ({
+          type: 'doubles',
+          sets: [
+            { set: 1, courts: [{ court: 'Court 1', teamA: [players[0], players[1]], teamB: [players[2], players[3]] }] },
+            { set: 2, courts: [{ court: 'Court 1', teamA: [players[0], players[2]], teamB: [players[1], players[3]] }] }
+          ]
+        });
+
+        const chosenOrder = [];
+        for (let s = 0; s < 4; s++) {
+          const sched = makeDoublesSchedule();
+          const ts = baseNow + s * 3 * 24 * 60 * 60 * 1000;
+          const duties = assignBallDutyForSchedule(sched, { chatId, now: ts });
+          assert.equal(duties.length, 1);
+          assert.equal(sched.sets[0].courts[0].ballDuty.playerName, duties[0].playerName);
+          assert.equal(sched.sets[1].courts[0].ballDuty, undefined, 'Set 2 must not get separate Ball Duty');
+          chosenOrder.push(duties[0].playerName);
+          recordDraw(`poll_bd_${s}`, sched, ts, chatId);
+        }
+
+        // Over 4 consecutive sessions, each of the 4 players should have been assigned Ball Duty exactly once
+        assert.deepEqual([...new Set(chosenOrder)].sort(), [...players].sort());
+
+        // Verify persisted inside pair-history.json draw objects
+        const raw = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf-8'));
+        assert.equal(raw.draws.length, 4);
+        assert.ok(raw.draws.every((d) => Array.isArray(d.ballDuty) && d.ballDuty.length === 1));
+
+        // Rematch (re-recording same pollId) replaces entry rather than adding a 5th draw
+        const rematchSched = makeDoublesSchedule();
+        const rematchTs = baseNow + 3 * 3 * 24 * 60 * 60 * 1000 + 60000;
+        assignBallDutyForSchedule(rematchSched, { chatId, now: rematchTs, excludePollId: 'poll_bd_3' });
+        recordDraw('poll_bd_3', rematchSched, rematchTs, chatId);
+        const statsAfterRematch = getBallDutyStats(chatId, { now: rematchTs });
+        assert.equal(statsAfterRematch.totalSessions, 4);
+        assert.equal(statsAfterRematch.totalAssignedCans, 4);
+
+        // Window expires after >30 days so counts reset to 0 in trailing 30-day stats
+        const after35Days = baseNow + 45 * 24 * 60 * 60 * 1000;
+        const expiredStats = getBallDutyStats(chatId, { now: after35Days });
+        assert.equal(expiredStats.totalAssignedCans, 0);
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+      }
+    });
+
+    it('assigns distinct players per court in multi-court draws and defers away from prebooked court owners on ties', () => {
+      const chatId = 'test_ball_duty_multi@g.us';
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      groupsConfig.getScoresRetentionMonths = () => 1;
+
+      try {
+        save({ draws: [] });
+        const now = Date.now();
+        const sched = {
+          type: 'doubles',
+          sets: [
+            {
+              set: 1,
+              courts: [
+                { court: 'Court 2', teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] },
+                { court: 'Court 3', teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Heidi'] }
+              ]
+            }
+          ]
+        };
+
+        // On exact 0-can tie, bookers (Alice on Court 2, Eve on Court 3) should be deferred when non-bookers exist
+        const duties = assignBallDutyForSchedule(sched, {
+          chatId,
+          now,
+          prebookedCourts: [
+            { court: 'Court 2', player: 'Alice' },
+            { court: 'Court 3', player: 'Eve' }
+          ]
+        });
+        assert.equal(duties.length, 2);
+        assert.notEqual(duties[0].playerName, duties[1].playerName);
+        assert.notEqual(duties[0].playerName, 'Alice');
+        assert.notEqual(duties[1].playerName, 'Eve');
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+      }
+    });
+
+    it('supports reassignBallDuty (including multi-court prompt) and formatBallDutyReport', () => {
+      const chatId = 'test_ball_duty_swap@g.us';
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      groupsConfig.getScoresRetentionMonths = () => 1;
+
+      try {
+        save({ draws: [] });
+        const now = Date.now();
+        const sched = {
+          type: 'doubles',
+          sets: [
+            {
+              set: 1,
+              courts: [
+                { court: 'Court 1', teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] },
+                { court: 'Court 2', teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Heidi'] }
+              ]
+            }
+          ]
+        };
+        assignBallDutyForSchedule(sched, { chatId, now });
+        recordDraw('poll_swap_1', sched, now, chatId);
+
+        // Without court specified on multi-court draw, returns helpful prompt
+        const promptRes = reassignBallDuty({ chatId, playerQuery: 'Bob', now });
+        assert.ok(promptRes.error);
+        assert.match(promptRes.error, /Multiple courts exist/i);
+
+        // Specifying Court 2 updates Court 2 cleanly
+        const okRes = reassignBallDuty({ chatId, courtQuery: 'Court 2', playerQuery: 'Frank', now });
+        assert.equal(okRes.ok, true);
+        assert.equal(okRes.court, 'Court 2');
+        assert.equal(okRes.playerName, 'Frank');
+
+        const report = formatBallDutyReport(chatId, { now });
+        assert.match(report, /Ball Duty — Last 30 Days/);
+        assert.match(report, /Latest Matchup Assignments/);
+        assert.match(report, /Court 2:\* Frank/);
+        assert.match(report, /due next/i);
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+      }
     });
   });
 });

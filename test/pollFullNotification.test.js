@@ -217,7 +217,7 @@ describe('Poll Full Group Notifications', () => {
     ], ctx2);
     assert.equal(ctx2.activePolls.get(autoRes.pollId).status, 'resolved');
     assert.equal(sent.filter((m) => m.content?.text && /Poll is full/i.test(m.content.text)).length, 0);
-    assert.ok(sent.some((m) => m.content?.text && /Set 1|vs/i.test(m.content.text)));
+    assert.ok(sent.some((m) => (m.content?.image && /Matchups/i.test(m.content?.caption || '')) || (m.content?.text && /Set 1|vs/i.test(m.content.text))));
   });
 
   it('sends poll-full message for non-standard player count (e.g. 6 spots) even when lineupGeneration=filled', async () => {
@@ -478,7 +478,8 @@ describe('Poll Full Group Notifications', () => {
 
     assert.equal(pollState.status, 'resolved');
     assert.ok(pollState.lastSchedule);
-    const matchupMsgs1 = sent.filter((m) => m.content?.text && /Set 1|vs/i.test(m.content.text));
+    const isMatchupMsg = (m) => Boolean((m.content?.image && /Matchups/i.test(m.content?.caption || '')) || (m.content?.text && /Set 1|vs/i.test(m.content.text)));
+    const matchupMsgs1 = sent.filter(isMatchupMsg);
     assert.equal(matchupMsgs1.length, 1);
 
     // Dave unvotes -> reopens resolved poll to active and notifies group
@@ -502,9 +503,10 @@ describe('Poll Full Group Notifications', () => {
     ], ctx);
 
     assert.equal(pollState.status, 'resolved');
-    const matchupMsgs2 = sent.filter((m) => m.content?.text && /Set 1|vs/i.test(m.content.text));
+    const matchupMsgs2 = sent.filter(isMatchupMsg);
     assert.equal(matchupMsgs2.length, 2);
-    assert.match(matchupMsgs2[1].content.text, /Eve/);
+    assert.ok(pollState.lastPlayers.includes('Eve'));
+    assert.match(JSON.stringify(pollState.lastSchedule), /Eve/);
   });
 
   it('handles capped opt-in waitlist promotion quietly and notifies only when dropping below capacity', async () => {
@@ -591,9 +593,10 @@ describe('Poll Full Group Notifications', () => {
       { pollUpdateMessageKey: { participant: 'p5@s.whatsapp.net' }, senderTimestampMs: 1500, vote: { selectedOptions: [hash8] } }
     ], ctx);
     assert.equal(pollState.timeSlots[0].status, 'resolved');
-    const matchups = sent.filter((m) => m.content?.text && /Set 1|vs/i.test(m.content.text));
+    const matchups = sent.filter((m) => (m.content?.image && /Matchups/i.test(m.content?.caption || '')) || (m.content?.text && /Set 1|vs/i.test(m.content.text)));
     assert.equal(matchups.length, 2);
-    assert.match(matchups[1].content.text, /Eve/);
+    assert.ok(pollState.timeSlots[0].lastPlayers.includes('Eve'));
+    assert.match(JSON.stringify(pollState.timeSlots[0].lastSchedule), /Eve/);
   });
 
   it('notifies for manual polls when someone unvotes after full (and quotes with fromMe=false)', async () => {

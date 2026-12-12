@@ -5017,7 +5017,8 @@ describe('pollCommands', () => {
 
       assert.equal(pollState.status, "resolved");
       assert.ok(messageSent, "Matchups message should be sent to WhatsApp group");
-      assert.match(messageSent.content.text, /Matchups|Court|Doubles|Teams/i);
+      assert.ok(Buffer.isBuffer(messageSent.content.image), "Matchups infographic image should be sent");
+      assert.match(messageSent.content.caption, /Matchups|Ball Duty/i);
     });
 
     describe("lineup reminders at lead time", () => {
@@ -7723,8 +7724,9 @@ describe('pollCommands', () => {
       assert.equal(p3.status, 'resolved');
 
       // Verify combined matchups message was sent
-      const matchupsMsg = sentMessages.find((m) => m.text && (m.text.includes('Court 1') || m.text.includes('vs')));
+      const matchupsMsg = sentMessages.find((m) => (m.image && /Matchups|Ball Duty/i.test(m.caption || '')) || (m.text && (m.text.includes('Court 1') || m.text.includes('vs'))));
       assert.ok(matchupsMsg, 'Combined matchups should have been posted');
+      assert.equal(p1.lastSchedule?.sets?.[0]?.courts?.length, 7);
     });
 
     it('cancelling one poll in a multi-poll session deletes all sibling polls', async () => {

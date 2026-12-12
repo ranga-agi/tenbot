@@ -935,8 +935,10 @@ describe('Custom Poll Title Support', () => {
             messageStore: new Map()
           }
         );
-        const sentText = sock.sentMessages.find((m) => m.msg?.text?.includes('Saturday Showdown'))?.msg?.text;
+        const sentMsg = sock.sentMessages.find((m) => (m.msg?.caption || m.msg?.text || '').includes('Saturday Showdown'))?.msg;
+        const sentText = sentMsg?.caption || sentMsg?.text;
         assert.ok(sentText, 'Expected multi-time matchup message to include custom title');
+        assert.ok(Buffer.isBuffer(sentMsg?.image), 'Expected multi-time matchup message to include infographic image');
         assert.match(sentText, /^📅 Saturday Showdown — Saturday 8 AM/);
       } finally {
         ratings.ensureRated = origEnsureRated;

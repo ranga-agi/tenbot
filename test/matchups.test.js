@@ -1,5 +1,6 @@
-const { describe, it } = require('node:test');
+const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
 const {
   generateMatchups,
   formatMatchups,
@@ -7,8 +8,23 @@ const {
   findMatchupFor,
   SETS_PER_SESSION
 } = require('../lib/matchups');
+const pairHistory = require('../lib/pairHistory');
 
 describe('matchups', () => {
+  let originalHistory = null;
+  before(() => {
+    if (fs.existsSync(pairHistory.HISTORY_FILE)) {
+      originalHistory = fs.readFileSync(pairHistory.HISTORY_FILE, 'utf-8');
+    }
+  });
+  after(() => {
+    if (originalHistory !== null) {
+      fs.writeFileSync(pairHistory.HISTORY_FILE, originalHistory);
+    } else if (fs.existsSync(pairHistory.HISTORY_FILE)) {
+      fs.unlinkSync(pairHistory.HISTORY_FILE);
+    }
+  });
+
   describe('generateMatchups', () => {
     it('should generate a singles matchup for 2 players', () => {
       const players = ['Alice', 'Bob'];
@@ -19,6 +35,8 @@ describe('matchups', () => {
       assert.equal(schedule.sets[0].courts.length, 1);
       assert.equal(schedule.sets[0].courts[0].teamA[0].name, 'Alice');
       assert.equal(schedule.sets[0].courts[0].teamB[0].name, 'Bob');
+      assert.ok(schedule.sets[0].courts[0].ballDuty?.playerName, 'Singles court should receive Ball Duty');
+      assert.equal(schedule.ballDuty.length, 1);
     });
 
     it('should generate rotating doubles matchups for 4 players across SETS_PER_SESSION sets', () => {
@@ -35,6 +53,11 @@ describe('matchups', () => {
         const allSetPlayers = [...court.teamA.map((p) => p.name), ...court.teamB.map((p) => p.name)].sort();
         assert.deepEqual(allSetPlayers, ['Alice', 'Bob', 'Charlie', 'Dave'].sort());
       }
+      assert.ok(schedule.sets[0].courts[0].ballDuty?.playerName, 'Set 1 should assign Ball Duty');
+      for (let s = 1; s < schedule.sets.length; s++) {
+        assert.equal(schedule.sets[s].courts[0].ballDuty, undefined, `Set ${s + 1} should not have duplicate Ball Duty`);
+      }
+      assert.equal(schedule.ballDuty.length, 1);
     });
 
     it('should generate 2 courts for 8 players', () => {
@@ -46,6 +69,8 @@ describe('matchups', () => {
       for (const set of schedule.sets) {
         assert.equal(set.courts.length, 2);
       }
+      assert.equal(schedule.ballDuty.length, 2);
+      assert.notEqual(schedule.ballDuty[0].playerName, schedule.ballDuty[1].playerName);
     });
 
     it('should respect fixedPairs pairing constraints across sets', () => {
@@ -83,6 +108,7 @@ describe('matchups', () => {
 
       assert.match(formatted, /Singles/i);
       assert.match(formatted, /Alice vs Bob/);
+      assert.match(formatted, /🎾 Ball Duty: /);
     });
 
     it('should format doubles matchups with sets', () => {
@@ -90,7 +116,11 @@ describe('matchups', () => {
       const formatted = formatMatchups(schedule);
 
       assert.match(formatted, /Set 1:/);
+      assert.match(formatted, /🎾 Ball Duty: /);
       assert.match(formatted, /Set 2:/);
+
+      const withoutDuty = formatMatchups(schedule, { includeBallDuty: false });
+      assert.doesNotMatch(withoutDuty, /Ball Duty/);
     });
 
     it('should NOT label 3-player (2 vs 1) lineup as Singles', () => {
@@ -123,6 +153,7 @@ describe('matchups', () => {
 
       assert.equal(summary.type, 'singles');
       assert.equal(summary.sets.length, 1);
+      assert.equal(summary.sets[0].courts[0].ballDuty, undefined, 'summarizeSchedule stays lightweight without ballDuty');
 
       const found = findMatchupFor(summary, ['Alice']);
       assert.ok(found);

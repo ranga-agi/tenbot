@@ -433,6 +433,11 @@ describe('Opt-In (Yes/No) Poll Size Cap Feature', () => {
 
       // Manual !matchups slices to 4
       await generateMatchupsFromPoll(sock, CHAT_ID, res.pollId, null, {}, ctx);
+      const imgMsg = sent[sent.length - 1]?.content || {};
+      assert.ok(Buffer.isBuffer(imgMsg.image));
+      assert.deepEqual(state.lastPlayers, ['Player1', 'Player2', 'Player3', 'Player4']);
+
+      await generateMatchupsFromPoll(sock, CHAT_ID, res.pollId, null, { textOnly: true }, ctx);
       const manualMsg = sent[sent.length - 1]?.content?.text || '';
       assert.ok(manualMsg.length > 0);
       assert.match(manualMsg, /Player1/);
