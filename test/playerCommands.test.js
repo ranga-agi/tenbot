@@ -10,6 +10,7 @@ const {
   handleScoreCommand,
   handleEditScore,
   parseMatchResultExpression,
+  handleFreeformScore,
   handlePlayerCommand,
   splitScoreCommandEntries,
   nameFor,
@@ -17,6 +18,7 @@ const {
 } = require('../lib/commands/player');
 const namesStore = require('../lib/names');
 const stats = require('../lib/stats');
+const ratings = require('../lib/ratings');
 
 describe('playerCommands', () => {
   describe('parseSide', () => {
@@ -462,6 +464,78 @@ describe('playerCommands', () => {
       const res = await handlePlayerCommand(sock, '!certstatus', '120363@g.us', 'Alice', '123@s.whatsapp.net');
       assert.ok(res);
       assert.match(res, /TennisRecord SSL certificate check status/);
+    });
+  });
+
+  describe('WhatsApp mention (@digits) resolution across namesStore, ratings, and freeform scores', () => {
+    it('should resolve @digits mentions and freeform score reports to canonical LIDs and display names', () => {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { DATA_DIR } = require('../lib/paths');
+      const GROUP_ID = '120363403838804991@g.us';
+      const scoreFile = stats.getScoresFilePath(GROUP_ID);
+      const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+
+      const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+      const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+      const origGroupNamesRaw = groupNamesFile && fs.existsSync(groupNamesFile) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+
+      try {
+        if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        namesStore.setName('111000111@lid', 'FFAlpha', [], '14085551111@s.whatsapp.net');
+        namesStore.setName('12213414@lid', 'FFBravo', [], '14085552222@s.whatsapp.net');
+        namesStore.setName('2131312313@lid', 'FFCharlie', [], '14085553333@s.whatsapp.net');
+        namesStore.setName('1231233@lid', 'FFDelta', [], '14085554444@s.whatsapp.net');
+        namesStore.setGroupMembers(GROUP_ID, [
+          { lid: '111000111@lid', id: '14085551111@s.whatsapp.net' },
+          { lid: '12213414@lid', id: '14085552222@s.whatsapp.net' },
+          { lid: '2131312313@lid', id: '14085553333@s.whatsapp.net' },
+          { lid: '1231233@lid', id: '14085554444@s.whatsapp.net' }
+        ]);
+
+        // namesStore.findIdByNameOrAlias should strip @ and resolve LID / PN mentions
+        assert.equal(namesStore.findIdByNameOrAlias('@12213414', GROUP_ID)?.id, '12213414@lid');
+        assert.equal(namesStore.findIdByNameOrAlias('@14085552222', GROUP_ID)?.id, '12213414@lid');
+
+        // ratings.setRating with @digits should store under <digits>@lid, not literal '@digits'
+        ratings.setRating('@12213414', 3.75);
+        assert.equal(ratings.load().players['@12213414'], undefined);
+        assert.equal(ratings.getRating('12213414@lid'), 3.75);
+
+        // Free-form score report with bidi isolates & @mentions
+        const msgText = 'FFAlpha & \u2068@12213414\u2069 beat @2131312313 & @1231233 7-5';
+        const reply = handleFreeformScore(
+          [msgText],
+          GROUP_ID,
+          'FFAlpha',
+          new Map(),
+          null,
+          {
+            senderJid: '111000111@lid',
+            mentionedJids: ['12213414@lid', '2131312313@lid', '1231233@lid']
+          }
+        );
+        assert.ok(reply);
+        assert.match(reply, /Recorded: FFAlpha & FFBravo vs FFCharlie & FFDelta \(7-5\)/);
+
+        const saved = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+        assert.deepEqual(saved[0].winners, ['111000111@lid', '12213414@lid']);
+        assert.deepEqual(saved[0].losers, ['2131312313@lid', '1231233@lid']);
+      } finally {
+        if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        if (origGroupNamesRaw !== null && groupNamesFile) fs.writeFileSync(groupNamesFile, origGroupNamesRaw);
+        else if (groupNamesFile && fs.existsSync(groupNamesFile)) fs.unlinkSync(groupNamesFile);
+        if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+        else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsRaw !== null) ratings.save(JSON.parse(origRatingsRaw));
+        else if (fs.existsSync(RATINGS_FILE)) {
+          fs.unlinkSync(RATINGS_FILE);
+          ratings.save({ players: {} });
+        }
+      }
     });
   });
 });

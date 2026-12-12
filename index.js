@@ -99,7 +99,8 @@ const {
   recurringCommands,
   pollCommands,
   lineupCommands,
-  extractQuotedContext
+  extractQuotedContext,
+  extractMessageContextInfo
 } = require('./lib/commands');
 
 const { nameFor } = playerCommands;
@@ -797,11 +798,15 @@ async function getResponse(sock, rawText, chatId, sender, msg, contextOverride =
   }
 
   // Free-form score report
+  const mentionedJids = extractMessageContextInfo(msg)?.mentionedJid || [];
+  const freeformSenderJid = msg?.key?.participant || msg?.key?.remoteJid || null;
   const freeformScore = playerCommands.handleFreeformScore(
     [text, stripLeadingTrigger(text), promptText],
     chatId,
     sender,
-    activePolls
+    activePolls,
+    null,
+    { senderJid: freeformSenderJid, mentionedJids }
   );
   if (freeformScore) return freeformScore;
 
@@ -1215,6 +1220,7 @@ if (require.main === module) {
   playerActivity.migrateLegacyActivityFile();
   stats.migrateDefMatchesToVs();
   stats.migrateSlashRecordedMatches();
+  stats.migrateScoresToCanonicalIds();
   pollCommands.cleanupExpiredPolls(getPollContext());
   setInterval(() => {
     pollCommands.cleanupExpiredPolls(getPollContext());
@@ -1491,6 +1497,7 @@ async function startBot() {
         }
         console.log(`✅ Tennis group bot is ready and listening for ${allowedCount} group(s).`);
         await groupSync.syncGroupMembership(sock);
+        stats.migrateScoresToCanonicalIds();
       } catch (err) {
         console.error('[groups] Failed to pre-fetch groups on connection open:', err.message);
       }

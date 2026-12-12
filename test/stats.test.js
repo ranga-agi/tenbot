@@ -13,6 +13,8 @@ const {
   scoreSetPoints,
   migrateDefMatchesToVs,
   migrateSlashRecordedMatches,
+  migrateScoresToCanonicalIds,
+  resolveMatchDisplaySides,
   getRecentMatches,
   getScores,
   findMatchByIdOrIndex,
@@ -40,9 +42,11 @@ const {
   handleListScores,
   handleDeleteScore,
   handleEditScore,
-  handleFreeformScore
+  handleFreeformScore,
+  canUserManageScore
 } = require('../lib/commands/player');
 const ratings = require('../lib/ratings');
+const namesStore = require('../lib/names');
 const groupsConfig = require('../lib/groupsConfig');
 const { DATA_DIR } = require('../lib/paths');
 
@@ -1634,6 +1638,236 @@ describe('stats', () => {
           if (origRatingsRaw !== null) {
             ratings.save(JSON.parse(origRatingsRaw));
           } else if (fs.existsSync(RATINGS_FILE)) {
+            fs.unlinkSync(RATINGS_FILE);
+            ratings.save({ players: {} });
+          }
+          resetStatsStore();
+        }
+      });
+    });
+
+    describe('canonical LID storage, dynamic name resolution, and migrateScoresToCanonicalIds', () => {
+      it('should store canonical LIDs for @mentions and registered players, resolve display names dynamically across outputs, and survive renames', async () => {
+        const GROUP_ID = '120363403838804888@g.us';
+        const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+        const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+        const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+        const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+        const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+        const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+        const origGroupNamesRaw = groupNamesFile && fs.existsSync(groupNamesFile) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+
+        try {
+          resetStatsStore();
+          namesStore.setName('12000111@lid', 'TestAlpha', [], '14085550111@s.whatsapp.net');
+          namesStore.setName('12213414@lid', 'TestBravo', [], '14085550222@s.whatsapp.net');
+          namesStore.setName('2131312313@lid', 'TestCharlie', [], '14085550333@s.whatsapp.net');
+          namesStore.setName('1231233@lid', 'TestDelta', [], '14085550444@s.whatsapp.net');
+          namesStore.setGroupMembers(GROUP_ID, [
+            { lid: '12000111@lid', id: '14085550111@s.whatsapp.net' },
+            { lid: '12213414@lid', id: '14085550222@s.whatsapp.net' },
+            { lid: '2131312313@lid', id: '14085550333@s.whatsapp.net' },
+            { lid: '1231233@lid', id: '14085550444@s.whatsapp.net' },
+            { lid: '99998888@lid' }
+          ]);
+          ratings.setRating('12000111@lid', 3.5);
+          ratings.setRating('12213414@lid', 3.5);
+          ratings.setRating('2131312313@lid', 3.5);
+          ratings.setRating('1231233@lid', 3.5);
+
+          const reply = handleScoreCommand(
+            '!score TestAlpha & \u2068@12213414\u2069 beat @2131312313 & @1231233 7-5',
+            GROUP_ID,
+            { mentionedJids: ['12213414@lid', '2131312313@lid', '1231233@lid'] }
+          );
+          assert.match(reply, /Recorded: TestAlpha & TestBravo vs TestCharlie & TestDelta \(7-5\)/);
+          assert.equal(reply.includes('@12213414'), false);
+          assert.equal(reply.includes('@2131312313'), false);
+          assert.equal(reply.includes('@1231233'), false);
+
+          const stored = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+          assert.equal(stored.length, 1);
+          assert.deepEqual(stored[0].winners, ['12000111@lid', '12213414@lid']);
+          assert.deepEqual(stored[0].losers, ['2131312313@lid', '1231233@lid']);
+          assert.equal(stored[0].winner, 'TestAlpha & TestBravo');
+          assert.equal(stored[0].loser, 'TestCharlie & TestDelta');
+          assert.deepEqual(stored[0].ratingChanges.map((c) => c.id), [
+            '12000111@lid',
+            '12213414@lid',
+            '2131312313@lid',
+            '1231233@lid'
+          ]);
+          assert.deepEqual(stored[0].ratingChanges.map((c) => c.name), [
+            'TestAlpha',
+            'TestBravo',
+            'TestCharlie',
+            'TestDelta'
+          ]);
+
+          // Rename TestBravo -> BravoRenamed in names.json without modifying scores/<group>.json
+          namesStore.setName('12213414@lid', 'BravoRenamed', [], '14085550222@s.whatsapp.net');
+
+          const listOut = handleListScores(GROUP_ID, '@12213414');
+          assert.match(listOut, /Player: BravoRenamed/);
+          assert.match(listOut, /TestAlpha & BravoRenamed/);
+
+          const board = getLeaderboard(GROUP_ID, { skipPrune: true });
+          const bravoEntry = board.find((p) => p.id === '12213414@lid');
+          assert.ok(bravoEntry);
+          assert.equal(bravoEntry.name, 'BravoRenamed');
+
+          const winnersSummary = formatMonthlyWinnersSummary(GROUP_ID);
+          assert.match(winnersSummary, /BravoRenamed/);
+
+          // Ownership check by LID even if pushName is stale/different
+          const sock = { groupMetadata: async () => ({ participants: [] }) };
+          const canEdit = await canUserManageScore(sock, GROUP_ID, '12213414@lid', 'StalePushName', stored[0]);
+          assert.equal(canEdit, true);
+
+          // Unregistered @99998888 gets stored as 99998888@lid and auto-resolves once registered later
+          const unregReply = handleScoreCommand(
+            '!score TestAlpha vs @99998888 6-2',
+            GROUP_ID,
+            { mentionedJids: ['99998888@lid'] }
+          );
+          assert.match(unregReply, /Recorded: TestAlpha vs Player \(8888\) \(6-2\)/);
+          const storedAfterUnreg = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+          assert.deepEqual(storedAfterUnreg[1].losers, ['99998888@lid']);
+          assert.equal(storedAfterUnreg[1].ratingChanges[1].id, '99998888@lid');
+          assert.equal(storedAfterUnreg[1].ratingChanges[1].name, 'Player (8888)');
+
+          // Now register 99998888@lid as "Newcomer" -> dynamically resolved everywhere
+          namesStore.setName('99998888@lid', 'Newcomer');
+          assert.match(handleListScores(GROUP_ID, '2'), /Newcomer/);
+          const boardAfterReg = getLeaderboard(GROUP_ID, { skipPrune: true });
+          assert.ok(boardAfterReg.some((p) => p.id === '99998888@lid' && p.name === 'Newcomer'));
+        } finally {
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          if (origGroupNamesRaw !== null && groupNamesFile) {
+            fs.writeFileSync(groupNamesFile, origGroupNamesRaw);
+          } else if (groupNamesFile && fs.existsSync(groupNamesFile)) {
+            fs.unlinkSync(groupNamesFile);
+          }
+          if (origNamesRaw !== null) {
+            fs.writeFileSync(NAMES_FILE, origNamesRaw);
+          } else if (fs.existsSync(NAMES_FILE)) {
+            fs.unlinkSync(NAMES_FILE);
+          }
+          namesStore.reload();
+          if (origRatingsRaw !== null) {
+            ratings.save(JSON.parse(origRatingsRaw));
+          } else if (fs.existsSync(RATINGS_FILE)) {
+            fs.unlinkSync(RATINGS_FILE);
+            ratings.save({ players: {} });
+          }
+          resetStatsStore();
+        }
+      });
+
+      it('should migrate legacy scores with @digits mentions and unambiguous names to canonical LIDs idempotently', () => {
+        const GROUP_ID = '120363403838804889@g.us';
+        const OTHER_GROUP_ID = '120363403838804890@g.us';
+        const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+        const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+        const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+        const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+        const otherGroupNamesFile = namesStore.getGroupFilePath(OTHER_GROUP_ID);
+        const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+        const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+        const origGroupNamesRaw = groupNamesFile && fs.existsSync(groupNamesFile) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+        const origOtherGroupNamesRaw = otherGroupNamesFile && fs.existsSync(otherGroupNamesFile) ? fs.readFileSync(otherGroupNamesFile, 'utf-8') : null;
+
+        try {
+          resetStatsStore();
+          namesStore.setName('12000111@lid', 'MigAlpha');
+          namesStore.setName('12213414@lid', 'MigBravo');
+          namesStore.setName('2131312313@lid', 'MigCharlie');
+          namesStore.setName('3331111@lid', 'MigSam');
+          namesStore.setName('3332222@lid', 'MigSam');
+          namesStore.setGroupMembers(GROUP_ID, [
+            { lid: '12000111@lid' },
+            { lid: '12213414@lid' },
+            { lid: '2131312313@lid' },
+            { lid: '3331111@lid' },
+            { lid: '3332222@lid' }
+          ]);
+
+          // Simulate orphaned @12213414 key in ratings.json
+          const rData = ratings.load();
+          rData.players['@12213414'] = { rating: 3.6, locallyModified: true, updatedAt: new Date().toISOString() };
+          ratings.save(rData);
+
+          const legacyMatch = {
+            id: 'm_mig_canon_1',
+            winner: 'MigAlpha & @12213414',
+            loser: '@2131312313 & UnregisteredGuest',
+            winners: ['MigAlpha', '@12213414'],
+            losers: ['@2131312313', 'UnregisteredGuest'],
+            score: '7-5',
+            sets: [[7, 5]],
+            format: 'vs',
+            ratingChanges: [
+              { name: 'MigAlpha', delta: 0.04, from: 3.0, to: 3.04 },
+              { name: '@12213414', delta: 0.04, from: 3.56, to: 3.6 },
+              { name: '@2131312313', delta: -0.04, from: 3.0, to: 2.96 },
+              { name: 'UnregisteredGuest', delta: -0.04, from: 3.0, to: 2.96 }
+            ],
+            date: new Date().toISOString(),
+            chatId: GROUP_ID
+          };
+          const ambiguousMatch = {
+            id: 'm_mig_canon_2',
+            winner: 'MigSam',
+            loser: 'UnregisteredGuest',
+            winners: ['MigSam'],
+            losers: ['UnregisteredGuest'],
+            score: '6-4',
+            sets: [[6, 4]],
+            format: 'vs',
+            ratingChanges: [],
+            date: new Date().toISOString(),
+            chatId: GROUP_ID
+          };
+          saveGroupScores(GROUP_ID, [legacyMatch, ambiguousMatch]);
+
+          const migratedCount = migrateScoresToCanonicalIds(GROUP_ID);
+          assert.equal(migratedCount, 1);
+
+          const updated = JSON.parse(fs.readFileSync(scoreFile, 'utf-8'));
+          assert.deepEqual(updated[0].winners, ['12000111@lid', '12213414@lid']);
+          assert.deepEqual(updated[0].losers, ['2131312313@lid', 'UnregisteredGuest']);
+          assert.equal(updated[0].winner, 'MigAlpha & MigBravo');
+          assert.equal(updated[0].loser, 'MigCharlie & UnregisteredGuest');
+          assert.equal(updated[0].ratingChanges[0].id, '12000111@lid');
+          assert.equal(updated[0].ratingChanges[1].id, '12213414@lid');
+          assert.equal(updated[0].ratingChanges[1].name, 'MigBravo');
+          assert.equal(updated[0].ratingChanges[2].id, '2131312313@lid');
+          assert.equal(updated[0].ratingChanges[2].name, 'MigCharlie');
+          assert.equal(updated[0].ratingChanges[3].id, undefined);
+          assert.equal(updated[0].ratingChanges[3].name, 'UnregisteredGuest');
+
+          // Ambiguous name in same group is left untouched to avoid guessing wrong person
+          assert.deepEqual(updated[1].winners, ['MigSam']);
+
+          // Orphaned @12213414 key in ratings.json was migrated to 12213414@lid
+          const rAfter = ratings.load();
+          assert.equal(rAfter.players['@12213414'], undefined);
+          assert.equal(rAfter.players['12213414@lid'].rating, 3.6);
+
+          // Second run is idempotent
+          const secondCount = migrateScoresToCanonicalIds(GROUP_ID);
+          assert.equal(secondCount, 0);
+        } finally {
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          for (const [gf, raw] of [[groupNamesFile, origGroupNamesRaw], [otherGroupNamesFile, origOtherGroupNamesRaw]]) {
+            if (raw !== null && gf) fs.writeFileSync(gf, raw);
+            else if (gf && fs.existsSync(gf)) fs.unlinkSync(gf);
+          }
+          if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+          else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+          namesStore.reload();
+          if (origRatingsRaw !== null) ratings.save(JSON.parse(origRatingsRaw));
+          else if (fs.existsSync(RATINGS_FILE)) {
             fs.unlinkSync(RATINGS_FILE);
             ratings.save({ players: {} });
           }
