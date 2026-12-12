@@ -1,6 +1,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const path = require('path');
 const {
   generateMatchups,
   formatMatchups,
@@ -12,12 +13,32 @@ const pairHistory = require('../lib/pairHistory');
 
 describe('matchups', () => {
   let originalHistory = null;
+  let originalDirExists = false;
+  const originalGroupFiles = new Map();
+
   before(() => {
     if (fs.existsSync(pairHistory.HISTORY_FILE)) {
       originalHistory = fs.readFileSync(pairHistory.HISTORY_FILE, 'utf-8');
     }
+    originalDirExists = fs.existsSync(pairHistory.HISTORY_DIR);
+    if (originalDirExists) {
+      for (const f of fs.readdirSync(pairHistory.HISTORY_DIR)) {
+        if (f.endsWith('.json')) {
+          originalGroupFiles.set(f, fs.readFileSync(path.join(pairHistory.HISTORY_DIR, f), 'utf-8'));
+        }
+      }
+    }
   });
   after(() => {
+    pairHistory.reset();
+    if (originalDirExists) {
+      fs.mkdirSync(pairHistory.HISTORY_DIR, { recursive: true });
+      for (const [f, content] of originalGroupFiles.entries()) {
+        fs.writeFileSync(path.join(pairHistory.HISTORY_DIR, f), content);
+      }
+    } else if (fs.existsSync(pairHistory.HISTORY_DIR)) {
+      try { fs.rmdirSync(pairHistory.HISTORY_DIR); } catch (_) {}
+    }
     if (originalHistory !== null) {
       fs.writeFileSync(pairHistory.HISTORY_FILE, originalHistory);
     } else if (fs.existsSync(pairHistory.HISTORY_FILE)) {

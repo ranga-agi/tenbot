@@ -1218,6 +1218,7 @@ async function handleMessage(sock, msg, groupName) {
 // Background sweeps (only active when running directly as main application)
 if (require.main === module) {
   playerActivity.migrateLegacyActivityFile();
+  pairHistory.migrateLegacyHistoryFile();
   stats.migrateDefMatchesToVs();
   stats.migrateSlashRecordedMatches();
   stats.migrateScoresToCanonicalIds();

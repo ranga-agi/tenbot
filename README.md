@@ -175,7 +175,7 @@ Set 2:
 - **Singles & Doubles**: Supports 2 players (singles) or multiples of 4 (doubles across 1+ courts).
 - **Rotations**: Lowest-repeat draws ensure players partner with different teammates each set and face different opponents.
 - **Pair Preferences**: Supports keeping specific players on the same team (e.g. `!matchups keeping Mike and Sara on same team`).
-- **Freshness across weeks**: Past partnerships from the last 3 weeks are remembered in `data/pair-history.json` and weighted to avoid repeat pairings across sessions.
+- **Freshness across groups**: Past partnerships (and monthly Ball Duty assignments) are remembered per group in `data/pair-history/<groupId>.json` and weighted to avoid repeat pairings across sessions.
 - **Even courts**: The draw balances pairings so court rating sums are within **0.49** of each other.
 - **Slot Conflicts & Manual Lineups**: In bot fixed-spot polls, `--slot-check` (default on) warns voters who pick an already-claimed slot. Manual lineups posted in chat (including minor name typos) are recognized to avoid duplicate fallback draws.
 

@@ -1,6 +1,7 @@
 const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const path = require('path');
 
 const {
   parseMatchupsArgs,
@@ -24,17 +25,36 @@ function isValidPng(buf) {
 
 describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
   let originalHistory = null;
+  let originalDirExists = false;
+  const originalGroupFiles = new Map();
   let origEnsureRated = null;
 
   before(() => {
     if (fs.existsSync(pairHistory.HISTORY_FILE)) {
       originalHistory = fs.readFileSync(pairHistory.HISTORY_FILE, 'utf-8');
     }
+    originalDirExists = fs.existsSync(pairHistory.HISTORY_DIR);
+    if (originalDirExists) {
+      for (const f of fs.readdirSync(pairHistory.HISTORY_DIR)) {
+        if (f.endsWith('.json')) {
+          originalGroupFiles.set(f, fs.readFileSync(path.join(pairHistory.HISTORY_DIR, f), 'utf-8'));
+        }
+      }
+    }
     origEnsureRated = ratings.ensureRated;
   });
 
   after(() => {
     ratings.ensureRated = origEnsureRated;
+    pairHistory.reset();
+    if (originalDirExists) {
+      fs.mkdirSync(pairHistory.HISTORY_DIR, { recursive: true });
+      for (const [f, content] of originalGroupFiles.entries()) {
+        fs.writeFileSync(path.join(pairHistory.HISTORY_DIR, f), content);
+      }
+    } else if (fs.existsSync(pairHistory.HISTORY_DIR)) {
+      try { fs.rmdirSync(pairHistory.HISTORY_DIR); } catch (_) {}
+    }
     if (originalHistory !== null) {
       fs.writeFileSync(pairHistory.HISTORY_FILE, originalHistory);
     } else if (fs.existsSync(pairHistory.HISTORY_FILE)) {
@@ -43,7 +63,7 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
   });
 
   beforeEach(() => {
-    pairHistory.save({ draws: [] });
+    pairHistory.reset();
     ratings.ensureRated = async () => {};
   });
 
@@ -203,7 +223,7 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
         assert.match(report, /Ball Duty — Last 30 Days/);
         assert.match(report, /Latest Matchup Assignments/);
 
-        // !ballduty swap Charlie updates M1 in pair-history.json
+        // !ballduty swap Charlie updates M1 in data/pair-history/<chatId>.json
         const swapReply = await routeCommand(mockSock, '!ballduty swap Charlie', CHAT_ID, 'Alice', senderMsg, ctx);
         assert.match(swapReply, /Ball Duty updated.*M1.*Charlie/i);
 

@@ -1,19 +1,26 @@
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const path = require('path');
 const {
   pairsInSchedule,
   recordDraw,
   getPairWeights,
   prune,
+  pruneExpiredDraws,
   load,
   save,
+  reset,
+  migrateLegacyHistoryFile,
+  getGroupFilePath,
   pairKey,
   getBallDutyStats,
   assignBallDutyForSchedule,
   reassignBallDuty,
   formatBallDutyReport,
-  HISTORY_FILE
+  HISTORY_FILE,
+  HISTORY_DIR,
+  DEFAULT_SCOPE
 } = require('../lib/pairHistory');
 const {
   LEADERBOARD_NOTIFICATIONS_FILE,
@@ -23,6 +30,8 @@ const groupsConfig = require('../lib/groupsConfig');
 
 describe('pairHistory', () => {
   let originalHistory = null;
+  let originalDirExists = false;
+  const originalGroupFiles = new Map();
   let originalNotifications = null;
   let notificationsExisted = false;
 
@@ -30,15 +39,41 @@ describe('pairHistory', () => {
     if (fs.existsSync(HISTORY_FILE)) {
       originalHistory = fs.readFileSync(HISTORY_FILE, 'utf-8');
     }
+    originalDirExists = fs.existsSync(HISTORY_DIR);
+    if (originalDirExists) {
+      for (const f of fs.readdirSync(HISTORY_DIR)) {
+        if (f.endsWith('.json')) {
+          originalGroupFiles.set(f, fs.readFileSync(path.join(HISTORY_DIR, f), 'utf-8'));
+        }
+      }
+    }
     notificationsExisted = fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE);
     if (notificationsExisted) {
       originalNotifications = fs.readFileSync(LEADERBOARD_NOTIFICATIONS_FILE, 'utf-8');
     }
   });
 
+  beforeEach(() => {
+    reset();
+    if (fs.existsSync(HISTORY_FILE)) {
+      fs.unlinkSync(HISTORY_FILE);
+    }
+  });
+
   after(() => {
+    reset();
+    if (originalDirExists) {
+      fs.mkdirSync(HISTORY_DIR, { recursive: true });
+      for (const [f, content] of originalGroupFiles.entries()) {
+        fs.writeFileSync(path.join(HISTORY_DIR, f), content);
+      }
+    } else if (fs.existsSync(HISTORY_DIR)) {
+      try { fs.rmdirSync(HISTORY_DIR); } catch (_) {}
+    }
     if (originalHistory !== null) {
       fs.writeFileSync(HISTORY_FILE, originalHistory);
+    } else if (fs.existsSync(HISTORY_FILE)) {
+      fs.unlinkSync(HISTORY_FILE);
     }
     if (notificationsExisted) {
       fs.writeFileSync(LEADERBOARD_NOTIFICATIONS_FILE, originalNotifications);
@@ -246,11 +281,160 @@ describe('pairHistory', () => {
         groupsConfig.getScoresRetentionMonths = () => 0;
         assert.deepEqual(prune(draws, jan02, chatId), []);
 
-        save({ draws: [] });
+        save({ draws: [] }, chatId);
         const count = recordDraw('poll_zero', {
           sets: [{ courts: [{ teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
         }, jan02, chatId);
         assert.equal(count, 0);
+      } finally {
+        groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
+      }
+    });
+  });
+
+  describe('Per-group storage & legacy migration', () => {
+    it('stores each group in its own data/pair-history/<chatId>.json file without cross-group leakage', () => {
+      const now = Date.now();
+      const groupA = '120363111111111111@g.us';
+      const groupB = '120363222222222222@g.us';
+
+      const schedA = {
+        sets: [{ courts: [{ teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+      };
+      const schedB = {
+        sets: [{ courts: [{ teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Heidi'] }] }]
+      };
+
+      recordDraw('poll_a1', schedA, now, groupA);
+      recordDraw('poll_b1', schedB, now, groupB);
+
+      const fileA = getGroupFilePath(groupA);
+      const fileB = getGroupFilePath(groupB);
+      assert.equal(fileA, path.join(HISTORY_DIR, `${groupA}.json`));
+      assert.equal(fileB, path.join(HISTORY_DIR, `${groupB}.json`));
+      assert.equal(fs.existsSync(fileA), true);
+      assert.equal(fs.existsSync(fileB), true);
+      assert.equal(fs.existsSync(HISTORY_FILE), false, 'Should not write to legacy flat file');
+
+      const rawA = JSON.parse(fs.readFileSync(fileA, 'utf-8'));
+      const rawB = JSON.parse(fs.readFileSync(fileB, 'utf-8'));
+      assert.equal(rawA.draws.length, 1);
+      assert.equal(rawA.draws[0].pollId, 'poll_a1');
+      assert.equal(rawB.draws.length, 1);
+      assert.equal(rawB.draws[0].pollId, 'poll_b1');
+
+      assert.equal(load(now, groupA).draws.length, 1);
+      assert.equal(load(now, groupB).draws.length, 1);
+      assert.equal(getPairWeights(now, groupA).partner.has(pairKey('Eve', 'Frank')), false);
+      assert.equal(getPairWeights(now, groupB).partner.has(pairKey('Alice', 'Bob')), false);
+    });
+
+    it('migrates legacy data/pair-history.json into per-group files automatically and deduplicates', () => {
+      const now = Date.now();
+      const iso1 = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const iso2 = new Date(now - 1 * 24 * 60 * 60 * 1000).toISOString();
+      const groupA = '120363333333333333@g.us';
+      const groupB = '120363444444444444@g.us';
+
+      // Pre-existing per-group draw for groupA with the same pollId+at to verify deduplication
+      save({
+        draws: [
+          {
+            pollId: 'legacy_a1',
+            chatId: groupA,
+            at: iso1,
+            partners: [['Alice', 'Bob']],
+            opponents: [['Alice', 'Charlie']],
+            ballDuty: [{ court: 'Court 1', playerId: 'Alice', playerName: 'Alice' }]
+          }
+        ]
+      }, groupA);
+
+      // Legacy flat file containing groupA (duplicate + another draw), groupB, and unscoped draw
+      fs.writeFileSync(HISTORY_FILE, JSON.stringify({
+        draws: [
+          {
+            pollId: 'legacy_a1',
+            chatId: groupA,
+            at: iso1,
+            partners: [['Alice', 'Bob']],
+            opponents: [['Alice', 'Charlie']],
+            ballDuty: [{ court: 'Court 1', playerId: 'Alice', playerName: 'Alice' }]
+          },
+          {
+            pollId: 'legacy_b1',
+            chatId: groupB,
+            at: iso2,
+            partners: [['Eve', 'Frank']],
+            opponents: [['Eve', 'Grace']],
+            ballDuty: [{ court: 'Court 1', playerId: 'Eve', playerName: 'Eve' }]
+          },
+          {
+            pollId: 'legacy_unscoped',
+            chatId: null,
+            at: iso2,
+            partners: [['X', 'Y']],
+            opponents: []
+          }
+        ]
+      }, null, 2));
+
+      const res = migrateLegacyHistoryFile();
+      assert.equal(res.migrated, true);
+      assert.equal(res.groups, 3);
+      assert.equal(res.draws, 3);
+      assert.equal(fs.existsSync(HISTORY_FILE), false, 'Legacy file removed after migration');
+
+      const loadedA = load(now, groupA);
+      assert.equal(loadedA.draws.length, 1, 'Duplicate draw was not duplicated');
+      assert.equal(loadedA.draws[0].ballDuty[0].playerName, 'Alice');
+
+      const loadedB = load(now, groupB);
+      assert.equal(loadedB.draws.length, 1);
+      assert.equal(loadedB.draws[0].ballDuty[0].playerName, 'Eve');
+
+      const defaultFile = getGroupFilePath(DEFAULT_SCOPE);
+      assert.equal(fs.existsSync(defaultFile), true);
+      assert.equal(load(now).draws.length, 1);
+      assert.equal(load(now).draws[0].pollId, 'legacy_unscoped');
+    });
+
+    it('pruneExpiredDraws sweeps all per-group files with each group retention policy', () => {
+      const groupKeep = 'test_prune_keep@g.us';
+      const groupDrop = 'test_prune_drop@g.us';
+      const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
+      if (fs.existsSync(LEADERBOARD_NOTIFICATIONS_FILE)) {
+        fs.unlinkSync(LEADERBOARD_NOTIFICATIONS_FILE);
+      }
+
+      try {
+        const dec10 = new Date('2026-12-10T18:00:00Z').getTime();
+        groupsConfig.getScoresRetentionMonths = (gid) => (gid === groupKeep ? 2 : 1);
+
+        save({
+          draws: [
+            { pollId: 'keep_nov', chatId: groupKeep, at: '2026-11-05T18:00:00Z', partners: [['A', 'B']], opponents: [] },
+            { pollId: 'keep_dec', chatId: groupKeep, at: '2026-12-05T18:00:00Z', partners: [['A', 'B']], opponents: [] }
+          ]
+        }, groupKeep);
+
+        save({
+          draws: [
+            { pollId: 'drop_nov', chatId: groupDrop, at: '2026-11-05T18:00:00Z', partners: [['C', 'D']], opponents: [] },
+            { pollId: 'drop_dec', chatId: groupDrop, at: '2026-12-05T18:00:00Z', partners: [['C', 'D']], opponents: [] }
+          ]
+        }, groupDrop);
+
+        markLeaderboardMonthPublished(groupKeep, '2026-11');
+        markLeaderboardMonthPublished(groupDrop, '2026-11');
+
+        const pruned = pruneExpiredDraws(dec10);
+        assert.equal(pruned, 1);
+
+        const rawKeep = JSON.parse(fs.readFileSync(getGroupFilePath(groupKeep), 'utf-8'));
+        const rawDrop = JSON.parse(fs.readFileSync(getGroupFilePath(groupDrop), 'utf-8'));
+        assert.deepEqual(rawKeep.draws.map((d) => d.pollId), ['keep_nov', 'keep_dec']);
+        assert.deepEqual(rawDrop.draws.map((d) => d.pollId), ['drop_dec']);
       } finally {
         groupsConfig.getScoresRetentionMonths = origGetRetentionMonths;
       }
@@ -294,14 +478,14 @@ describe('pairHistory', () => {
     });
   });
 
-  describe('Ball Duty tracking & 30-day fair distribution inside pair-history.json', () => {
-    it('stores ballDuty in pair-history.json, avoids repeat duty within 30 days, and does not double-count on rematch', () => {
+  describe('Ball Duty tracking & 30-day fair distribution inside per-group pair history', () => {
+    it('stores ballDuty in data/pair-history/<chatId>.json, avoids repeat duty within 30 days, and does not double-count on rematch', () => {
       const chatId = 'test_ball_duty_fair@g.us';
       const origGetRetentionMonths = groupsConfig.getScoresRetentionMonths;
       groupsConfig.getScoresRetentionMonths = () => 1;
 
       try {
-        save({ draws: [] });
+        save({ draws: [] }, chatId);
         const baseNow = new Date('2026-12-10T18:00:00Z').getTime();
         const players = ['Alice', 'Bob', 'Charlie', 'Dave'];
 
@@ -328,8 +512,8 @@ describe('pairHistory', () => {
         // Over 4 consecutive sessions, each of the 4 players should have been assigned Ball Duty exactly once
         assert.deepEqual([...new Set(chosenOrder)].sort(), [...players].sort());
 
-        // Verify persisted inside pair-history.json draw objects
-        const raw = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf-8'));
+        // Verify persisted inside per-group data/pair-history/<chatId>.json draw objects
+        const raw = JSON.parse(fs.readFileSync(getGroupFilePath(chatId), 'utf-8'));
         assert.equal(raw.draws.length, 4);
         assert.ok(raw.draws.every((d) => Array.isArray(d.ballDuty) && d.ballDuty.length === 1));
 
@@ -357,7 +541,7 @@ describe('pairHistory', () => {
       groupsConfig.getScoresRetentionMonths = () => 1;
 
       try {
-        save({ draws: [] });
+        save({ draws: [] }, chatId);
         const now = Date.now();
         const sched = {
           type: 'doubles',
@@ -396,7 +580,7 @@ describe('pairHistory', () => {
       groupsConfig.getScoresRetentionMonths = () => 1;
 
       try {
-        save({ draws: [] });
+        save({ draws: [] }, chatId);
         const now = Date.now();
         const sched = {
           type: 'doubles',
