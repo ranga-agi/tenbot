@@ -294,7 +294,7 @@ describe('Unified Leaderboard & Club Honors Infographic (!leaderboard / --text)'
       assert.match(res.svg, /Alice &amp; Bob/);
     });
 
-    it('renders clean overflow notice when more than 12 players are ranked', () => {
+    it('renders clean overflow notice when more than 10 players are ranked', () => {
       const synthRows = Array.from({ length: 14 }, (_, i) => ({
         rank: i + 1,
         name: `Player ${i + 1}`,
@@ -322,7 +322,9 @@ describe('Unified Leaderboard & Club Honors Infographic (!leaderboard / --text)'
         awards: []
       });
       assert.ok(Buffer.isBuffer(buffer));
-      assert.match(svg, /\+2 more ranked players/);
+      assert.match(svg, /#10/);
+      assert.doesNotMatch(svg, />#11</);
+      assert.match(svg, /\+4 more ranked players/);
     });
 
     it('returns plain text standings + superlatives for --text and empty message when no scores exist', async () => {
