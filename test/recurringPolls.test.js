@@ -2240,24 +2240,22 @@ describe('recurringPolls', () => {
         const mon9pm = { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 21, minute: 0 };
         const mockSock = { isConnected: true, sendMessage: async () => ({ key: { id: 'ok' } }) };
 
-        for (let i = 0; i < 2; i++) {
-          await checkAndPostRecurringPolls({
-            sock: mockSock,
-            recurringPolls,
-            persistPolls: () => {},
-            createMatchPoll: async () => ({ err: 'Failed to send poll message: Connection Closed', sendFailed: true }),
-            getTargetGroupJid: async () => sched.remoteJid,
-            customSanJoseParts: mon9pm
-          });
-          await checkAndPostRecurringPolls({
-            sock: mockSock,
-            recurringPolls,
-            persistPolls: () => {},
-            createMatchPoll: async () => { throw new Error('Stream Errored (restart required)'); },
-            getTargetGroupJid: async () => sched.remoteJid,
-            customSanJoseParts: mon9pm
-          });
-        }
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls,
+          persistPolls: () => {},
+          createMatchPoll: async () => ({ err: 'Failed to send poll message: Connection Closed', sendFailed: true }),
+          getTargetGroupJid: async () => sched.remoteJid,
+          customSanJoseParts: mon9pm
+        });
+        await checkAndPostRecurringPolls({
+          sock: mockSock,
+          recurringPolls,
+          persistPolls: () => {},
+          createMatchPoll: async () => { throw new Error('Stream Errored (restart required)'); },
+          getTargetGroupJid: async () => sched.remoteJid,
+          customSanJoseParts: mon9pm
+        });
         assert.equal(sched.postedMatchDates.includes('2026-12-01'), false);
         assert.notEqual(sched.lastPostedMatchDate, '2026-12-01');
 
@@ -2272,6 +2270,94 @@ describe('recurringPolls', () => {
         });
         assert.equal(posted, true);
         assert.equal(sched.postedMatchDates.includes('2026-12-01'), true);
+      } finally {
+        groupsConfig.saveRawConfig(origConfig);
+      }
+    });
+
+    it('caps retries at MAX_POST_RETRIES on sendFailed and thrown exceptions while keeping postedMatchDates unmarked', async () => {
+      const origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      try {
+        const mon9pm = { year: 2026, month: 10, day: 30, weekday: 'mon', hour: 21, minute: 0 };
+        const makeSched = (id) => ({
+          id,
+          remoteJid: '120363403838804497@g.us',
+          size: 4,
+          matchTime: '7pm',
+          matchHour: 19,
+          matchMinute: 0,
+          postTime: '8:45pm',
+          postHour: 20,
+          postMinute: 45,
+          postTimesByDay: {
+            2: { hour: 20, minute: 45, postHour: 20, postMinute: 45, daysBefore: 1, postDayIndex: 1, display: '8:45 PM' }
+          },
+          days: 'tue',
+          daysList: [2],
+          oneTime: true,
+          enabled: true,
+          completed: false,
+          postedMatchDates: [],
+          lastPostedMatchDate: null
+        });
+
+        // Case 1: sendFailed retries capped at MAX_POST_RETRIES (2 retries -> 3 total attempts)
+        const sendFailSched = makeSched('rec_cap_sendfailed');
+        const sentMsgs1 = [];
+        const mockSock1 = {
+          isConnected: true,
+          sendMessage: async (jid, content) => {
+            sentMsgs1.push(content.text);
+            return { key: { id: `notif_${sentMsgs1.length}` } };
+          }
+        };
+        let sendFailCalls = 0;
+        const polls1 = new Map([[sendFailSched.id, sendFailSched]]);
+        for (let i = 0; i < 5; i++) {
+          await checkAndPostRecurringPolls({
+            sock: mockSock1,
+            recurringPolls: polls1,
+            persistPolls: () => {},
+            createMatchPoll: async () => { sendFailCalls++; return { err: 'WhatsApp rejected message (ack error=479)', sendFailed: true }; },
+            getTargetGroupJid: async () => sendFailSched.remoteJid,
+            customSanJoseParts: mon9pm
+          });
+        }
+        assert.equal(sendFailCalls, 3, 'Should make 1 initial attempt + MAX_POST_RETRIES (2) retries on sendFailed');
+        assert.equal(sentMsgs1.length, 1, 'Should notify chat at most once when sendFailed retries are exhausted');
+        assert.equal(sendFailSched.postedMatchDates.includes('2026-12-01'), false);
+        assert.equal(sendFailSched.lastPostedMatchDate, null);
+        assert.equal(sendFailSched.completed, false);
+        assert.equal(sendFailSched.postAttempts['2026-12-01'].exhausted, true);
+
+        // Case 2: Thrown exceptions capped at MAX_POST_RETRIES (2 retries -> 3 total attempts)
+        const excSched = makeSched('rec_cap_exception');
+        const sentMsgs2 = [];
+        const mockSock2 = {
+          isConnected: true,
+          sendMessage: async (jid, content) => {
+            sentMsgs2.push(content.text);
+            return { key: { id: `notif_${sentMsgs2.length}` } };
+          }
+        };
+        let excCalls = 0;
+        const polls2 = new Map([[excSched.id, excSched]]);
+        for (let i = 0; i < 5; i++) {
+          await checkAndPostRecurringPolls({
+            sock: mockSock2,
+            recurringPolls: polls2,
+            persistPolls: () => {},
+            createMatchPoll: async () => { excCalls++; throw new Error('Stream Errored'); },
+            getTargetGroupJid: async () => excSched.remoteJid,
+            customSanJoseParts: mon9pm
+          });
+        }
+        assert.equal(excCalls, 3, 'Should make 1 initial attempt + MAX_POST_RETRIES (2) retries on thrown exceptions');
+        assert.equal(sentMsgs2.length, 1, 'Should notify chat at most once when exception retries are exhausted');
+        assert.equal(excSched.postedMatchDates.includes('2026-12-01'), false);
+        assert.equal(excSched.lastPostedMatchDate, null);
+        assert.equal(excSched.completed, false);
+        assert.equal(excSched.postAttempts['2026-12-01'].exhausted, true);
       } finally {
         groupsConfig.saveRawConfig(origConfig);
       }

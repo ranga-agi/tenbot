@@ -71,6 +71,13 @@ const pollStore = require('./lib/pollStore');
 const namesStore = require('./lib/names');
 const messageHistory = require('./lib/messageHistory');
 const { sendMessageAndRecord } = require('./lib/botMessage');
+const {
+  wrapSocketSendQueue,
+  attachAckTracker,
+  hasLiveWs,
+  delayMs,
+  DEFAULT_UNPIN_POLL_GAP_MS
+} = require('./lib/waReliability');
 const recurringPollsModule = require('./lib/recurringPolls');
 const groupsConfig = require('./lib/groupsConfig');
 const courtsConfig = require('./lib/courtsConfig');
@@ -1259,39 +1266,60 @@ if (require.main === module) {
 
   setInterval(() => {
     if (isSocketReady()) {
-      pollCommands.checkAndSendPollReminders(botSock, getPollContext());
-      pollCommands.checkCourtReleases(botSock, getPollContext());
-      pollCommands.checkPendingLineupGenerations(botSock, getPollContext());
-      pollCommands.unpinExpiredPolls(botSock, getPollContext()).catch((err) => {
-        console.error('[poll] Error in expired poll unpin sweep:', err.message);
-      });
-      weather.checkAndSendPollWeatherAlerts(botSock, getPollContext()).catch((err) => {
-        console.error('[weather-alert] Error in sweep:', err.message);
+      enqueueMaintenanceSweep(async () => {
+        if (!isSocketReady(botSock)) return;
+        const ctx = getPollContext();
+        await pollCommands.unpinExpiredPolls(botSock, ctx).catch((err) => {
+          console.error('[poll] Error in expired poll unpin sweep:', err.message);
+        });
+        await Promise.resolve(pollCommands.checkAndSendPollReminders(botSock, ctx)).catch((err) => {
+          console.error('[poll] Error in reminder sweep:', err.message);
+        });
+        await Promise.resolve(pollCommands.checkCourtReleases(botSock, ctx)).catch((err) => {
+          console.error('[poll] Error in court release sweep:', err.message);
+        });
+        await Promise.resolve(pollCommands.checkPendingLineupGenerations(botSock, ctx)).catch((err) => {
+          console.error('[poll] Error in lineup generation sweep:', err.message);
+        });
+        await weather.checkAndSendPollWeatherAlerts(botSock, ctx).catch((err) => {
+          console.error('[weather-alert] Error in sweep:', err.message);
+        });
       });
     }
   }, POLL_REMINDER_CHECK_INTERVAL_MS);
 
   setInterval(() => {
     if (isSocketReady()) {
-      recurringPollsModule.checkAndExecuteAdvanceBookings({
-        sock: botSock,
-        recurringPolls,
-        persistPolls,
-        preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
-        activePolls,
-        sendBookingNotifications: courtCommands.sendBookingNotifications
-      }).catch((err) => console.error('[advance-booking] Error in sweep:', err.message));
+      enqueueMaintenanceSweep(async () => {
+        if (!isSocketReady(botSock)) return;
+        const ctx = getPollContext();
+        const unpinnedIds = await pollCommands.unpinExpiredPolls(botSock, ctx).catch((err) => {
+          console.error('[poll] Error in pre-recurring unpin sweep:', err.message);
+          return [];
+        });
+        if (Array.isArray(unpinnedIds) && unpinnedIds.length > 0 && hasLiveWs(botSock)) {
+          await delayMs(DEFAULT_UNPIN_POLL_GAP_MS);
+        }
+        await recurringPollsModule.checkAndExecuteAdvanceBookings({
+          sock: botSock,
+          recurringPolls,
+          persistPolls,
+          preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
+          activePolls,
+          sendBookingNotifications: courtCommands.sendBookingNotifications
+        }).catch((err) => console.error('[advance-booking] Error in sweep:', err.message));
 
-      recurringPollsModule.checkAndPostRecurringPolls({
-        sock: botSock,
-        recurringPolls,
-        persistPolls,
-        createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, getPollContext()),
-        getTargetGroupJid: groupCommands.getTargetGroupJid,
-        preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
-        activePolls,
-        sendBookingNotifications: courtCommands.sendBookingNotifications
-      }).catch((err) => console.error('[recurring-poll] Error in sweep:', err.message));
+        await recurringPollsModule.checkAndPostRecurringPolls({
+          sock: botSock,
+          recurringPolls,
+          persistPolls,
+          createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, getPollContext()),
+          getTargetGroupJid: groupCommands.getTargetGroupJid,
+          preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
+          activePolls,
+          sendBookingNotifications: courtCommands.sendBookingNotifications
+        }).catch((err) => console.error('[recurring-poll] Error in sweep:', err.message));
+      });
     }
   }, RECURRING_POLL_CHECK_INTERVAL_MS);
 
@@ -1314,6 +1342,13 @@ if (require.main === module) {
       }
     }
   }, DAILY_ACTIVITY_SAVE_INTERVAL_MS);
+}
+
+let maintenanceSweepPromise = Promise.resolve();
+function enqueueMaintenanceSweep(fn) {
+  const next = maintenanceSweepPromise.catch(() => {}).then(fn);
+  maintenanceSweepPromise = next.catch(() => {});
+  return next;
 }
 
 let lastGoodWaVersion = null;
@@ -1351,7 +1386,7 @@ async function startBot() {
     auth: state,
     version,
     browser: Browsers.ubuntu('Chrome'),
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: 'warn' }),
     syncFullHistory: false,
     keepAliveIntervalMs: 25000,
     connectTimeoutMs: 60000,
@@ -1362,6 +1397,8 @@ async function startBot() {
       return stored.message || stored;
     }
   });
+  wrapSocketSendQueue(sock);
+  attachAckTracker(sock);
   botSock = sock;
   isBotConnected = false;
   sock.isConnected = false;
@@ -1504,31 +1541,45 @@ async function startBot() {
       }
 
       if (!isSocketReady(sock)) return;
-      const context = getPollContext();
-      playerCommands.publishMonthlyLeaderboards(sock).catch((err) => {
-        console.error('[leaderboard] Error publishing monthly leaderboard on startup:', err.message);
-      });
-      pollCommands.checkAndSendPollReminders(sock, context);
-      pollCommands.checkCourtReleases(sock, context);
-      recurringPollsModule.checkAndExecuteAdvanceBookings({
-        sock,
-        recurringPolls,
-        persistPolls,
-        preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
-        activePolls,
-        sendBookingNotifications: courtCommands.sendBookingNotifications
-      }).catch((err) => console.error('[advance-booking] Error in sweep:', err.message));
+      enqueueMaintenanceSweep(async () => {
+        if (!isSocketReady(sock)) return;
+        const context = getPollContext();
+        playerCommands.publishMonthlyLeaderboards(sock).catch((err) => {
+          console.error('[leaderboard] Error publishing monthly leaderboard on startup:', err.message);
+        });
+        const unpinnedIds = await pollCommands.unpinExpiredPolls(sock, context).catch((err) => {
+          console.error('[poll] Error in startup unpin sweep:', err.message);
+          return [];
+        });
+        if (Array.isArray(unpinnedIds) && unpinnedIds.length > 0 && hasLiveWs(sock)) {
+          await delayMs(DEFAULT_UNPIN_POLL_GAP_MS);
+        }
+        await Promise.resolve(pollCommands.checkAndSendPollReminders(sock, context)).catch((err) => {
+          console.error('[poll] Error in startup reminder sweep:', err.message);
+        });
+        await Promise.resolve(pollCommands.checkCourtReleases(sock, context)).catch((err) => {
+          console.error('[poll] Error in startup court release sweep:', err.message);
+        });
+        await recurringPollsModule.checkAndExecuteAdvanceBookings({
+          sock,
+          recurringPolls,
+          persistPolls,
+          preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
+          activePolls,
+          sendBookingNotifications: courtCommands.sendBookingNotifications
+        }).catch((err) => console.error('[advance-booking] Error in sweep:', err.message));
 
-      recurringPollsModule.checkAndPostRecurringPolls({
-        sock,
-        recurringPolls,
-        persistPolls,
-        createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context),
-        getTargetGroupJid: groupCommands.getTargetGroupJid,
-        preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
-        activePolls,
-        sendBookingNotifications: courtCommands.sendBookingNotifications
-      }).catch((err) => console.error('[recurring-poll] Error in sweep:', err.message));
+        await recurringPollsModule.checkAndPostRecurringPolls({
+          sock,
+          recurringPolls,
+          persistPolls,
+          createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context),
+          getTargetGroupJid: groupCommands.getTargetGroupJid,
+          preBookCourtsForMatch: (args) => pollCommands.preBookCourtsForMatch(args),
+          activePolls,
+          sendBookingNotifications: courtCommands.sendBookingNotifications
+        }).catch((err) => console.error('[recurring-poll] Error in sweep:', err.message));
+      });
     }
   });
 
@@ -1839,6 +1890,17 @@ async function startBot() {
             }
             continue;
           }
+        }
+
+        const msgErrorStatus = proto?.WebMessageInfo?.Status?.ERROR ?? 0;
+        if (update && update.status === msgErrorStatus && key?.fromMe) {
+          const failedId = key?.id || update.key?.id;
+          const errorParams = Array.isArray(update.messageStubParameters) ? update.messageStubParameters : [];
+          console.warn(`⚠️ [${new Date().toISOString()}] [wa-msg-error] WhatsApp returned error status for sent message ${failedId} in ${remoteJid} (params: ${JSON.stringify(errorParams)})`);
+          if (failedId && activePolls.has(failedId)) {
+            pollCommands.handlePollSendFailed(remoteJid, failedId, getPollContext(), { errorParams });
+          }
+          continue;
         }
 
         if (update && update.message === null) {
