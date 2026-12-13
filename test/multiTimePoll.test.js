@@ -15,6 +15,8 @@ const {
   handleModifyPollInstance,
   pollStatusText,
   executePollTool,
+  buildPollReminder,
+  sendPollReminder,
   checkAndSendPollReminders
 } = require('../lib/commands/poll');
 const {
@@ -1432,6 +1434,171 @@ describe('Multi-Time Poll Feature', () => {
         'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
       );
       assert.ok(simSingleOut.includes('Reminders:* On'), simSingleOut);
+    });
+  });
+
+  describe('Multi-time string normalization & reminder formatting/timing regression', () => {
+    const fixedSanJoseParts = (d) => {
+      const dt = d instanceof Date ? d : new Date(d || Date.now());
+      const { getSanJoseParts } = require('../lib/pollTime');
+      return getSanJoseParts(dt);
+    };
+
+    it('normalizes string-array timeSlots with compact times, strips duplicate title tennis emoji, and rejects unparseable slots', async () => {
+      let msgId = 0;
+      const sentPayloads = [];
+      const mockSock = {
+        groupMetadata: async () => ({ participants: [{ id: '11111@s.whatsapp.net', admin: 'admin' }] }),
+        sendMessage: async (jid, content) => {
+          msgId += 1;
+          sentPayloads.push({ jid, content });
+          return { key: { remoteJid: jid, id: `mt_norm_${msgId}`, fromMe: true }, message: {} };
+        }
+      };
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {},
+        customSanJoseParts: fixedSanJoseParts
+      };
+
+      // 1. String-array timeSlots (e.g. from create_poll) with compact AM/PM times & pre-prefixed title
+      const toolOut = await executePollTool(
+        mockSock,
+        'create_poll',
+        {
+          title: '🎾 Sat / Sun (Vote for time(s))',
+          when: 'Sat',
+          dayWord: 'Sat',
+          courtsStrategy: 'none',
+          timeSlots: [
+            'Sat 3pm', '330pm', '4pm', '430pm', '5pm', '530pm',
+            '6pm', '630pm', '7pm+', 'Sun 7am', 'Sun 730am', 'Sun 8am+'
+          ]
+        },
+        'Pramod',
+        '11111@s.whatsapp.net',
+        '120363403838804497@g.us',
+        {},
+        context
+      );
+      assert.match(toolOut, /Poll created/i);
+      const pollState = activePolls.get('mt_norm_1');
+      assert.ok(pollState);
+      assert.equal(pollState.type, 'multi_time');
+      assert.equal(pollState.timeSlots.length, 12);
+      assert.equal(pollState.timeSlots.every((s) => Boolean(s.label && s.label.trim())), true);
+      assert.equal(pollState.timeSlots[0].label, 'Sat 3 PM');
+      assert.equal(pollState.timeSlots[1].label, 'Sat 3:30 PM');
+      assert.equal(pollState.timeSlots[10].label, 'Sun 7:30 AM');
+      assert.equal(pollState.timeSlots[11].label, 'Sun 8 AM+');
+      assert.equal(pollState.when.includes(', ,'), false);
+      assert.equal((pollState.name.match(/🎾/gu) || []).length, 1);
+
+      const slot0Parts = fixedSanJoseParts(new Date(pollState.timeSlots[0].playAt));
+      assert.equal(slot0Parts.hour, 15);
+      assert.equal(slot0Parts.minute, 0);
+
+      // 2. Unparseable slots return an error instead of creating empty/"23:59" slots
+      const invalidOut = await executePollTool(
+        mockSock,
+        'create_poll',
+        {
+          dayWord: 'Sat',
+          courtsStrategy: 'none',
+          timeSlots: ['Sat 3pm', { foo: 'bar' }]
+        },
+        'Pramod',
+        '11111@s.whatsapp.net',
+        '120363403838804497@g.us',
+        {},
+        context
+      );
+      assert.match(invalidOut, /Could not understand time slot/i);
+      assert.equal(activePolls.has('mt_norm_2'), false);
+    });
+
+    it('formats multi_time reminders cleanly, matches 7.98h to 8h header, and targets next active slot after earlier slot passes', async () => {
+      const nowMs = new Date('2026-12-12T16:00:00-08:00').getTime(); // Sat 4:00 PM
+      const sat3pmMs = new Date('2026-12-12T15:00:00-08:00').getTime(); // passed
+      const sat6pmMs = new Date('2026-12-12T18:00:00-08:00').getTime(); // 2h remaining
+      const sun7amMs = new Date('2026-12-13T07:00:00-08:00').getTime(); // 15h remaining
+
+      // 1. 7.98h rounds to 8 and must use the 8h header ("*8 Hours to Match Time!*"), not "*8 Hours Until Court Time!*"
+      const r8 = buildPollReminder(
+        8,
+        {
+          type: 'multi_time',
+          title: '🎾 Sat / Sun (Vote for time(s))',
+          when: 'Sat , , , ',
+          timeSlots: [
+            { dayDisplay: 'Sat', timeDisplay: '3 PM' },
+            { dayDisplay: 'Sat', timeDisplay: '3:30 PM' },
+            { dayDisplay: 'Sun', timeDisplay: '7 AM' },
+            { dayDisplay: 'Sun', timeDisplay: '7:30 AM' }
+          ]
+        },
+        0,
+        0,
+        'None yet',
+        true,
+        4,
+        7.98,
+        { multiTimeRosterBlock: '*Time Slots:*\n• *Sat 3:30 PM* (4): Alice, Bob, Charlie, Dave' }
+      );
+      assert.match(r8.text, /^🎾 \*8 Hours to Match Time!\* — \*Sat \/ Sun \(4 time slots\)\* \(\*4 player\(s\) in\*\)/);
+      assert.doesNotMatch(r8.text, /Hours Until Court Time/i);
+      assert.doesNotMatch(r8.text, /🎾.*🎾.*Sat/i);
+      assert.doesNotMatch(r8.text, /,\s*,/);
+
+      // 2. sendPollReminder groups open slots cleanly and uses next upcoming slot (Sat 6 PM = 2h) after 3 PM passed
+      const sentPayloads = [];
+      const mockSock = {
+        user: { id: 'bot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => {
+          sentPayloads.push({ jid, content });
+          return { key: { id: 'rem_mt_1' } };
+        }
+      };
+      const opt330Hash = hashOptionName('Sat 3:30 PM');
+      const pollState = {
+        remoteJid: '120363403838804497@g.us',
+        type: 'multi_time',
+        title: '🎾 Sat / Sun (Vote for time(s))',
+        when: 'Sat 3pm, 3:30pm, 6pm, Sun 7am',
+        playAt: new Date(sat3pmMs).toISOString(),
+        latestPlayAt: new Date(sun7amMs).toISOString(),
+        reminders: true,
+        status: 'active',
+        timeSlots: [
+          { label: 'Sat 3 PM', optionLabel: 'Sat 3 PM', dayDisplay: 'Sat', timeDisplay: '3 PM', playAt: new Date(sat3pmMs).toISOString(), playAtMs: sat3pmMs, status: 'active' },
+          { label: 'Sat 6 PM', optionLabel: 'Sat 6 PM', dayDisplay: 'Sat', timeDisplay: '6 PM', playAt: new Date(sat6pmMs).toISOString(), playAtMs: sat6pmMs, status: 'active' },
+          { label: 'Sun 7 AM', optionLabel: 'Sun 7 AM', dayDisplay: 'Sun', timeDisplay: '7 AM', playAt: new Date(sun7amMs).toISOString(), playAtMs: sun7amMs, status: 'active' }
+        ],
+        voteBuffer: new Map([
+          ['u1@s.whatsapp.net', { pollUpdateMessageKey: { participant: 'u1@s.whatsapp.net' }, senderTimestampMs: 1000, vote: { selectedOptions: [opt330Hash] } }]
+        ])
+      };
+      const ok = await sendPollReminder(mockSock, 'p_mt_next', pollState, false, { activePolls: new Map([['p_mt_next', pollState]]), persistPolls: () => {} }, nowMs);
+      assert.equal(ok, true);
+      assert.equal(sentPayloads.length, 1);
+      assert.match(sentPayloads[0].content.text, /⚡ \*2 HOURS TO GO!\*/);
+      assert.match(sentPayloads[0].content.text, /\*Open \(0 votes\):\* Sat 6 PM, Sun 7 AM/);
+      assert.doesNotMatch(sentPayloads[0].content.text, /0: none yet/);
+
+      // 3. checkAndSendPollReminders also advances to next upcoming active slot instead of treating passed slot 0 as expired
+      sentPayloads.length = 0;
+      pollState.createdAt = new Date(nowMs - 3 * 3600 * 1000).toISOString();
+      pollState.sentReminders = [];
+      await checkAndSendPollReminders(
+        mockSock,
+        { activePolls: new Map([['p_mt_next', pollState]]), persistPolls: () => {} },
+        nowMs
+      );
+      assert.equal(sentPayloads.length, 1);
+      assert.match(sentPayloads[0].content.text, /⚡ \*2 HOURS TO GO!\*/);
     });
   });
 });
