@@ -13,7 +13,9 @@ const {
   handleSetPollSlots,
   handleReleasePollCourts,
   handleModifyPollInstance,
-  pollStatusText
+  pollStatusText,
+  executePollTool,
+  checkAndSendPollReminders
 } = require('../lib/commands/poll');
 const {
   extractCommonFlags,
@@ -1297,6 +1299,139 @@ describe('Multi-Time Poll Feature', () => {
         params: parseRecurringPollText('!recurringpoll 8am, 9am, 10am, 11am, 12pm, 1pm, 2pm, 3pm, 4pm, 5pm, 6pm, 7pm, 8pm post at 6am')
       });
       assert.ok(rec13.includes('12'));
+    });
+  });
+
+  describe('multi-time poll reminder defaults', () => {
+    const fixedSanJoseParts = { year: 2026, month: 12, day: 14, hour: 10, minute: 0, weekday: 1 }; // Monday 10:00 AM PT
+
+    it('defaults reminders to false for parsed and directly created multi-time polls, while keeping single-time at true and honoring explicit --reminders', async () => {
+      const parsedMulti = parsePollCreationText('!poll Saturday 8am, 9:30am');
+      assert.equal(parsedMulti.reminders, false);
+
+      const parsedMultiExplicit = parsePollCreationText('!poll Saturday 8am, 9:30am --reminders');
+      assert.equal(parsedMultiExplicit.reminders, true);
+
+      const parsedSingle = parsePollCreationText('!poll 4 Saturday 8am');
+      assert.equal(parsedSingle.reminders, true);
+
+      const sentPayloads = [];
+      let msgId = 0;
+      const mockSock = {
+        sendMessage: async (jid, content) => {
+          msgId += 1;
+          sentPayloads.push({ jid, content });
+          return { key: { remoteJid: jid, id: `mt_rem_${msgId}`, fromMe: true }, message: {} };
+        }
+      };
+
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {},
+        customSanJoseParts: fixedSanJoseParts
+      };
+
+      const multiRes = await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsedMulti.size, parsedMulti.when, parsedMulti.dayWord, parsedMulti.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsedMulti.timeSlots }
+      );
+      assert.equal(multiRes.err, null);
+      assert.equal(multiRes.reminders, false);
+      assert.equal(activePolls.get(multiRes.pollId).reminders, false);
+
+      // Simulate time advancing — automated reminder check must skip multi-time poll with reminders: false
+      const psMulti = activePolls.get(multiRes.pollId);
+      const beforeCount = sentPayloads.length;
+      await checkAndSendPollReminders(mockSock, {
+        ...context,
+        now: new Date(psMulti.playAt).getTime() - 2 * 3600000
+      });
+      assert.equal(sentPayloads.length, beforeCount);
+
+      // Explicit reminders: true overrides default for multi-time poll
+      const multiOnRes = await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsedMultiExplicit.size, parsedMultiExplicit.when, parsedMultiExplicit.dayWord, parsedMultiExplicit.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsedMultiExplicit.timeSlots, reminders: true }
+      );
+      assert.equal(multiOnRes.err, null);
+      assert.equal(multiOnRes.reminders, true);
+      assert.equal(activePolls.get(multiOnRes.pollId).reminders, true);
+
+      // Single-time poll still defaults to true when reminders is omitted
+      const singleRes = await createMatchPoll(
+        mockSock, '120363403838804497@g.us', 4, 'Saturday 8am', 'Saturday', '8am',
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context, {}
+      );
+      assert.equal(singleRes.err, null);
+      assert.equal(singleRes.reminders, true);
+      assert.equal(activePolls.get(singleRes.pollId).reminders, true);
+    });
+
+    it('defaults reminders to false for executePollTool (create_poll and simulate_poll) when multi-time unless reminders is true', async () => {
+      let msgId = 0;
+      const mockSock = {
+        groupMetadata: async () => ({ participants: [{ id: '11111@s.whatsapp.net', admin: 'admin' }] }),
+        sendMessage: async (jid) => {
+          msgId += 1;
+          return { key: { remoteJid: jid, id: `tool_rem_${msgId}`, fromMe: true }, message: {} };
+        }
+      };
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {},
+        customSanJoseParts: fixedSanJoseParts
+      };
+
+      await executePollTool(
+        mockSock, 'create_poll',
+        { when: 'Saturday 8am, 9:30am', dayWord: 'Saturday' },
+        'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
+      );
+      const createdMulti = activePolls.get('tool_rem_1');
+      assert.equal(createdMulti.type, 'multi_time');
+      assert.equal(createdMulti.reminders, false);
+
+      await executePollTool(
+        mockSock, 'create_poll',
+        { when: 'Saturday 8am, 9:30am', dayWord: 'Saturday', reminders: true },
+        'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
+      );
+      const createdMultiOn = activePolls.get('tool_rem_2');
+      assert.equal(createdMultiOn.type, 'multi_time');
+      assert.equal(createdMultiOn.reminders, true);
+
+      await executePollTool(
+        mockSock, 'create_poll',
+        { size: 4, when: 'Saturday 8am', dayWord: 'Saturday', timeWord: '8am' },
+        'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
+      );
+      const createdSingle = activePolls.get('tool_rem_3');
+      assert.equal(createdSingle.reminders, true);
+
+      const simMultiOut = await executePollTool(
+        mockSock, 'simulate_poll',
+        { when: 'Saturday 8am, 9:30am', dayWord: 'Saturday', courtsStrategy: 'none' },
+        'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
+      );
+      assert.ok(simMultiOut.includes('Reminders:* Off'), simMultiOut);
+
+      const simSingleOut = await executePollTool(
+        mockSock, 'simulate_poll',
+        { size: 4, when: 'Saturday 8am', dayWord: 'Saturday', timeWord: '8am', courtsStrategy: 'none' },
+        'Pramod', '11111@s.whatsapp.net', '120363403838804497@g.us', {}, context
+      );
+      assert.ok(simSingleOut.includes('Reminders:* On'), simSingleOut);
     });
   });
 });

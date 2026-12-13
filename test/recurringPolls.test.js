@@ -1401,6 +1401,49 @@ describe('recurringPolls', () => {
       assert.equal(sched.reminders, true);
       assert.ok(modRes.includes('Reminders for poll instances: *On*'));
     });
+
+    it('defaults reminders to false for multi-time recurring schedules and parser unless --reminders is given', async () => {
+      const parsedMultiDefault = parseRecurringPollText('!recurringpoll 8am, 9:30am mon-thu');
+      assert.equal(parsedMultiDefault.reminders, false);
+
+      const parsedMultiExplicit = parseRecurringPollText('!recurringpoll 8am, 9:30am mon-thu --reminders');
+      assert.equal(parsedMultiExplicit.reminders, true);
+
+      const recurringPolls = new Map();
+      const cardOff = await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363402559062529@g.us',
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        params: {
+          matchTime: '8am, 9:30am',
+          days: 'mon-thu'
+        }
+      });
+      const schedMultiOff = [...recurringPolls.values()][0];
+      assert.equal(schedMultiOff.isMultiTime, true);
+      assert.equal(schedMultiOff.reminders, false);
+      assert.ok(cardOff.includes('Reminders:* Off'));
+
+      const recurringPollsOn = new Map();
+      const cardOn = await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls: recurringPollsOn,
+        persistPolls: () => {},
+        targetChatId: '120363402559062529@g.us',
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        params: {
+          matchTime: '8am, 9:30am',
+          days: 'mon-thu',
+          reminders: true
+        }
+      });
+      const schedMultiOn = [...recurringPollsOn.values()][0];
+      assert.equal(schedMultiOn.isMultiTime, true);
+      assert.equal(schedMultiOn.reminders, true);
+      assert.ok(cardOn.includes('Reminders:* On'));
+    });
   });
 
   describe("recurring poll slot check display", () => {
