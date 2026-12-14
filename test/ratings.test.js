@@ -997,4 +997,263 @@ describe('ratings', () => {
       }
     });
   });
+
+  describe("TennisRecord browser verification PoW & transient error protection", () => {
+    const http = require("node:http");
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const tennisRecord = require("../lib/tennisRecord");
+    const ratings = require("../lib/ratings");
+    const namesStore = require("../lib/names");
+    const { TENNIS_RECORD_FILE } = require("../lib/paths");
+
+    it("solvePoWChallenge finds a valid counter matching TennisRecord SHA-256 difficulty", () => {
+      const token = "a".repeat(64);
+      const counter = tennisRecord.solvePoWChallenge(token);
+      assert.equal(typeof counter, "number");
+      const digest = crypto.createHash("sha256").update(`${token}:${counter}`).digest();
+      assert.equal(digest[0], 0);
+      assert.equal(digest[1] & 0xF0, 0);
+      assert.equal(tennisRecord.isBrowserVerificationPage("<!DOCTYPE html><html><head><title>Browser Verification</title></head><script src='/javascript/browser-protection.js'></script></html>"), true);
+      assert.equal(tennisRecord.isBrowserVerificationPage("<div>Player Profile</div>"), false);
+    });
+
+    it("automatically solves Browser Verification PoW challenge, caches cookie, and fetches profile rating", async () => {
+      const challengeToken = "testtoken_" + "b".repeat(54);
+      let challengeRequests = 0;
+      let verifyRequests = 0;
+      let challengeHTMLServed = 0;
+
+      const server = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        const cookies = req.headers.cookie || "";
+        const isVerified = cookies.includes("BrowserVerified=ok123");
+
+        if (url.pathname === "/BrowserChallenge.ashx" && url.searchParams.get("action") === "challenge") {
+          challengeRequests++;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ token: challengeToken }));
+        }
+
+        if (url.pathname === "/BrowserChallenge.ashx" && url.searchParams.get("action") === "verify") {
+          let body = "";
+          req.on("data", (c) => { body += c; });
+          req.on("end", () => {
+            verifyRequests++;
+            const parsed = JSON.parse(body || "{}");
+            const digest = crypto.createHash("sha256").update(`${parsed.token}:${parsed.counter}`).digest();
+            const valid = parsed.token === challengeToken && digest[0] === 0 && (digest[1] & 0xF0) === 0;
+            res.writeHead(200, {
+              "Content-Type": "application/json",
+              ...(valid ? { "Set-Cookie": "BrowserVerified=ok123; Path=/; HttpOnly" } : {})
+            });
+            res.end(JSON.stringify({ verified: valid }));
+          });
+          return;
+        }
+
+        if (!isVerified) {
+          challengeHTMLServed++;
+          res.writeHead(200, { "Content-Type": "text/html" });
+          return res.end(
+            "<!DOCTYPE html><html><head><title>Browser Verification</title></head>" +
+            "<body><h2>Checking your browser...</h2><p id='securityStatus'>Please wait.</p>" +
+            "<script src='/javascript/browser-protection.js'></script></body></html>"
+          );
+        }
+
+        if (url.pathname === "/adult/search.aspx") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          return res.end(`
+            <input name="firstname" /><input name="lastname" />
+            <table>
+              <tr>
+                <td><a href="/adult/profile.aspx?playername=Chandra%20Cheruku">Chandra Cheruku</a></td>
+                <td>San Jose, CA</td>
+                <td>M</td>
+                <td>3.0 C</td>
+              </tr>
+            </table>
+          `);
+        }
+
+        if (url.pathname === "/adult/profile.aspx") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          return res.end(`
+            <div>Player Profile</div>
+            <table>
+              <tr><td>Location</td><td>San Jose, CA</td></tr>
+              <tr>
+                <td>Estimated Dynamic Rating</td>
+                <td><span style="font-weight:bold;">3.3800 </span><br><span>12/01/2026</span></td>
+              </tr>
+            </table>
+          `);
+        }
+
+        res.writeHead(404);
+        res.end("Not found");
+      });
+
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = server.address().port;
+      const origConfigExists = fs.existsSync(TENNIS_RECORD_FILE);
+      const origConfigContent = origConfigExists ? fs.readFileSync(TENNIS_RECORD_FILE, "utf8") : null;
+
+      try {
+        tennisRecord.clearBrowserCookies();
+        tennisRecord.updateConfig({ url: `http://127.0.0.1:${port}`, enabled: true });
+
+        const res1 = await tennisRecord.fetchTennisRecordRating("Chandra Cheruku");
+        assert.equal(res1.success, true);
+        assert.equal(res1.tennisRecord, true);
+        assert.equal(res1.rating, 3.38);
+        assert.equal(res1.dynamicRatingDate, "2026-12-01");
+        assert.equal(res1.location, "San Jose, CA");
+        assert.equal(challengeRequests, 1);
+        assert.equal(verifyRequests, 1);
+        assert.equal(challengeHTMLServed, 1);
+
+        // Second request reuses cached BrowserVerified cookie without re-solving challenge
+        const res2 = await tennisRecord.fetchTennisRecordRating("Chandra Cheruku");
+        assert.equal(res2.success, true);
+        assert.equal(res2.rating, 3.38);
+        assert.equal(challengeRequests, 1, "Cookie should be cached across requests");
+        assert.equal(verifyRequests, 1);
+      } finally {
+        tennisRecord.clearBrowserCookies();
+        await new Promise((resolve) => server.close(resolve));
+        if (origConfigExists) fs.writeFileSync(TENNIS_RECORD_FILE, origConfigContent, "utf8");
+        else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
+        tennisRecord.reloadConfig();
+      }
+    });
+
+    it("classifies persistent verification block or HTTP 503 as transient instead of not_found", async () => {
+      const server = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        if (url.pathname === "/adult/search.aspx") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          return res.end(`
+            <input name="firstname" />
+            <table><tr>
+              <td><a href="/adult/profile.aspx?playername=Test%20Player">Test Player</a></td>
+              <td>San Jose, CA</td><td>M</td><td>3.5 C</td>
+            </tr></table>
+          `);
+        }
+        if (url.pathname === "/adult/profile.aspx") {
+          res.writeHead(503, { "Content-Type": "text/html" });
+          return res.end("Service Unavailable");
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = server.address().port;
+      const origConfigExists = fs.existsSync(TENNIS_RECORD_FILE);
+      const origConfigContent = origConfigExists ? fs.readFileSync(TENNIS_RECORD_FILE, "utf8") : null;
+
+      try {
+        tennisRecord.clearBrowserCookies();
+        tennisRecord.updateConfig({ url: `http://127.0.0.1:${port}`, enabled: true });
+        const res = await tennisRecord.fetchTennisRecordRating("Test Player");
+        assert.equal(res.success, false);
+        assert.equal(res.transient, true);
+        assert.equal(res.reason, "fetch_error");
+      } finally {
+        tennisRecord.clearBrowserCookies();
+        await new Promise((resolve) => server.close(resolve));
+        if (origConfigExists) fs.writeFileSync(TENNIS_RECORD_FILE, origConfigContent, "utf8");
+        else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
+        tennisRecord.reloadConfig();
+      }
+    });
+
+    it("does NOT set tennisRecord: false, reset rating to default, or send false alerts on transient lookup errors", async () => {
+      const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf8") : null;
+
+      const existingLid = "98765432101234@lid";
+      const newLid = "98765432101235@lid";
+      const sentAlerts = [];
+      const mockSock = {
+        sendMessage: async (jid, content) => {
+          sentAlerts.push({ jid, content });
+          return { key: { id: "alert-transient" } };
+        }
+      };
+
+      tennisRecord.fetchTennisRecordRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        transient: true,
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "browser_verification"
+      });
+      ratings.clearAlertsCache();
+      ratings.setBotSocket(mockSock);
+
+      try {
+        namesStore.setName(existingLid, "Transient Existing");
+        namesStore.setFullName(existingLid, "Transient Existing");
+        namesStore.setName(newLid, "Transient New");
+
+        const data = ratings.load();
+        data.players[existingLid] = {
+          rating: 4.10,
+          locallyModified: false,
+          tennisRecord: true,
+          tennisRecordUrl: "https://www.tennisrecord.com/adult/profile.aspx?playername=Transient%20Existing",
+          tennisRecordLocation: "San Jose, CA",
+          lastRefreshedAt: "2020-01-01T00:00:00.000Z",
+          updatedAt: "2020-01-01T00:00:00.000Z"
+        };
+        delete data.players[newLid];
+
+        // 1. refreshPeriodicRatings preserves rating, tennisRecord: true, and does not send alert
+        await ratings.refreshPeriodicRatings({ force: true, delayMs: 0 });
+        assert.equal(data.players[existingLid].rating, 4.10);
+        assert.equal(data.players[existingLid].tennisRecord, true);
+
+        // 2. updateRatingFromFullName preserves existing rating & URL on transient error
+        const fullRes = await ratings.updateRatingFromFullName(existingLid, "Transient Existing", { sock: mockSock });
+        assert.equal(fullRes.transient, true);
+        assert.equal(fullRes.rating, 4.10);
+        assert.equal(data.players[existingLid].rating, 4.10);
+        assert.equal(data.players[existingLid].tennisRecord, true);
+        assert.ok(data.players[existingLid].tennisRecordUrl);
+
+        // 3. resetRating preserves existing rating & tennisRecord: true on transient error
+        const resetRes = await ratings.resetRating(existingLid, { sock: mockSock });
+        assert.equal(resetRes.transient, true);
+        assert.equal(resetRes.rating, 4.10);
+        assert.equal(data.players[existingLid].rating, 4.10);
+        assert.equal(data.players[existingLid].tennisRecord, true);
+
+        // 4. ensureRated on new player sets tennisRecord: true & lastRefreshedAt: null for retry, with no false alert
+        await ratings.ensureRated([{ name: "Transient New", lid: newLid }]);
+        assert.equal(data.players[newLid].tennisRecord, true);
+        assert.equal(data.players[newLid].lastRefreshedAt, null);
+        assert.equal(sentAlerts.length, 0, "Should NOT send false 'Profile not found' superadmin alerts on transient error");
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origFetch;
+        ratings.clearAlertsCache();
+        ratings.setBotSocket(null);
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        const reloadedRatings = ratings.loadFromDisk();
+        ratings.load().players = reloadedRatings.players;
+      }
+    });
+  });
 });
