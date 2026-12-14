@@ -6,6 +6,9 @@ const {
   parseUnsetRatingCommand,
   handleUnsetRating,
   parseFullNameCommand,
+  normalizePhoneNumber,
+  parseMapLidLine,
+  parseMapLidCommand,
   parseAliasCommand,
   handleScoreCommand,
   handleEditScore,
@@ -16,6 +19,8 @@ const {
   nameFor,
   canUserManagePlayerAlias
 } = require('../lib/commands/player');
+const groupsConfig = require('../lib/groupsConfig');
+const groupCommands = require('../lib/commands/groupCommands');
 const namesStore = require('../lib/names');
 const stats = require('../lib/stats');
 const ratings = require('../lib/ratings');
@@ -651,6 +656,192 @@ describe('playerCommands', () => {
           fs.unlinkSync(RATINGS_FILE);
           ratings.save({ players: {} });
         }
+      }
+    });
+  });
+
+  describe('!maplid / !setlid / !mapphone phone-to-LID mapping command', () => {
+    it('normalizes phone numbers and parses single-line and multi-line batch inputs', () => {
+      assert.deepEqual(normalizePhoneNumber('(408) 555-1234'), {
+        e164: '+14085551234',
+        pnJid: '14085551234@s.whatsapp.net',
+        digits: '14085551234'
+      });
+      assert.deepEqual(normalizePhoneNumber('\u202A+44 7700 900123\u202C'), {
+        e164: '+447700900123',
+        pnJid: '447700900123@s.whatsapp.net',
+        digits: '447700900123'
+      });
+      assert.equal(normalizePhoneNumber('12345'), null);
+
+      assert.equal(parseMapLidLine('John Doe = +14085551234')?.name, 'John Doe');
+      assert.equal(parseMapLidLine('+14085551234 = John Doe')?.name, 'John Doe');
+      assert.equal(parseMapLidLine('John Doe (408) 555-1234')?.e164, '+14085551234');
+      assert.equal(parseMapLidLine('John, Jr., +447700900123')?.name, 'John, Jr.');
+      assert.equal(parseMapLidLine('John 2 4085551234')?.name, 'John 2');
+      assert.ok(parseMapLidLine('Player = +14085551234')?.error);
+
+      const batch = parseMapLidCommand(
+        '!mapphone\nAlice Smith = +14085551111\nBob Lee, (408) 555-2222\nbad line'
+      );
+      assert.equal(batch.entries.length, 2);
+      assert.equal(batch.entries[0].name, 'Alice Smith');
+      assert.equal(batch.entries[1].name, 'Bob Lee');
+      assert.equal(batch.entries[1].pnJid, '14085552222@s.whatsapp.net');
+      assert.equal(batch.errors.length, 1);
+    });
+
+    it('enforces admin/superadmin permission, resolves LIDs via sock.onWhatsApp, and saves names under LID in names.json', async () => {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { DATA_DIR } = require('../lib/paths');
+      const GROUP_A = '120363403838804992@g.us';
+      const GROUP_B = '120363403838804993@g.us';
+      const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+      const groupAFile = namesStore.getGroupFilePath(GROUP_A);
+      const groupBFile = namesStore.getGroupFilePath(GROUP_B);
+
+      const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+      const origGroupARaw = groupAFile && fs.existsSync(groupAFile) ? fs.readFileSync(groupAFile, 'utf-8') : null;
+      const origGroupBRaw = groupBFile && fs.existsSync(groupBFile) ? fs.readFileSync(groupBFile, 'utf-8') : null;
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const origIsGroupAllowed = groupsConfig.isGroupAllowed;
+      const origGetGroupConfig = groupsConfig.getGroupConfig;
+      const metaCache = groupCommands.getGroupMetadataCache();
+      const origMetaA = metaCache.get(GROUP_A);
+      const origMetaB = metaCache.get(GROUP_B);
+
+      try {
+        groupsConfig.isSuperAdmin = (jid) => jid === '999999999@lid';
+        groupsConfig.isGroupAllowed = (gId) => gId === GROUP_A || gId === GROUP_B;
+        groupsConfig.getGroupConfig = (gId) => ({ name: gId === GROUP_A ? 'Group A' : 'Group B' });
+
+        metaCache.set(GROUP_A, {
+          id: GROUP_A,
+          subject: 'Group A',
+          participants: [
+            { id: 'adminA@lid', lid: 'adminA@lid', admin: 'admin' },
+            { id: 'memberA@lid', lid: 'memberA@lid', admin: null },
+            { id: '7777777777@lid', lid: '7777777777@lid', admin: null }
+          ]
+        });
+        metaCache.set(GROUP_B, {
+          id: GROUP_B,
+          subject: 'Group B',
+          participants: [
+            { id: '8888888888@lid', lid: '8888888888@lid', admin: null }
+          ]
+        });
+
+        // Seed placeholder "Player" entry with pn: null in GROUP_A and another player in GROUP_B
+        namesStore.setName('7777777777@lid', 'Player', ['OldAlias'], null);
+        namesStore.setGroupMembers(GROUP_A, metaCache.get(GROUP_A).participants);
+        namesStore.setName('8888888888@lid', 'Other Group Player', [], null);
+        namesStore.setGroupMembers(GROUP_B, metaCache.get(GROUP_B).participants);
+
+        const sock = {
+          groupFetchAllParticipating: async () => ({
+            [GROUP_A]: metaCache.get(GROUP_A),
+            [GROUP_B]: metaCache.get(GROUP_B)
+          }),
+          groupMetadata: async (gId) => metaCache.get(gId),
+          onWhatsApp: async (...phones) => {
+            const out = [];
+            for (const p of phones) {
+              if (p === '+14085557777') {
+                out.push({ jid: '14085557777@s.whatsapp.net', exists: true, lid: '7777777777@lid' });
+              } else if (p === '+14085558888') {
+                out.push({ jid: '14085558888@s.whatsapp.net', exists: true, lid: '8888888888@lid' });
+              } else if (p === '+14085556666') {
+                out.push({ jid: '14085556666@s.whatsapp.net', exists: true, lid: '6666666666@lid' });
+              }
+            }
+            return out;
+          }
+        };
+
+        // 1. Regular non-admin member is rejected
+        const nonAdminRes = await handlePlayerCommand(
+          sock,
+          '!maplid Karthi Velu = +14085557777',
+          GROUP_A,
+          'Member',
+          'memberA@lid'
+        );
+        assert.match(nonAdminRes, /Only group admins or the bot superadmin/);
+
+        // 2. Group admin in GROUP_A replaces "Player" placeholder & pn: null, preserving aliases
+        const adminRes = await handlePlayerCommand(
+          sock,
+          '!maplid Karthi Velu = (408) 555-7777',
+          GROUP_A,
+          'AdminA',
+          'adminA@lid'
+        );
+        assert.match(adminRes, /Mapped \*Karthi Velu\* \(\+14085557777\) → `7777777777@lid`/);
+        assert.equal(namesStore.getName('7777777777@lid'), 'Karthi Velu');
+        assert.equal(namesStore.getFullName('7777777777@lid'), 'Karthi Velu');
+        assert.equal(namesStore.getPnByLid('7777777777@lid'), '14085557777@s.whatsapp.net');
+        assert.ok(namesStore.getAliases('7777777777@lid').includes('OldAlias'));
+        assert.equal(namesStore.findIdByNameOrAlias('Karthi Velu', GROUP_A)?.id, '7777777777@lid');
+
+        // 3. Group A admin cannot overwrite a player belonging exclusively to Group B
+        const crossGroupRes = await handlePlayerCommand(
+          sock,
+          '!maplid Hijack Name = +14085558888',
+          GROUP_A,
+          'AdminA',
+          'adminA@lid'
+        );
+        assert.match(crossGroupRes, /belongs to another group you do not admin/);
+        assert.equal(namesStore.getName('8888888888@lid'), 'Other Group Player');
+
+        // 4. Superadmin via DM can batch-map across groups (including unresolved phone reporting)
+        const superBatchRes = await handlePlayerCommand(
+          sock,
+          '!setlid\nVicky Sharma = +14085556666\nGroup B Update = +14085558888\nMissing User = +14085550000',
+          '999999999@lid',
+          'SuperAdmin',
+          '999999999@lid'
+        );
+        assert.match(superBatchRes, /Mapped 2 player\(s\) to LID/);
+        assert.match(superBatchRes, /Vicky Sharma/);
+        assert.match(superBatchRes, /6666666666@lid/);
+        assert.match(superBatchRes, /Could not resolve a WhatsApp LID for "Missing User"/);
+        assert.equal(namesStore.getName('6666666666@lid'), 'Vicky Sharma');
+        assert.equal(namesStore.getName('8888888888@lid'), 'Group B Update');
+
+        // 5. Group admin via DM with --group flag
+        const adminDmRes = await handlePlayerCommand(
+          sock,
+          '!linkphone Karthi V = 408-555-7777 --group="Group A"',
+          'adminA@lid',
+          'AdminA',
+          'adminA@lid'
+        );
+        assert.match(adminDmRes, /Mapped \*Karthi V\*/);
+        assert.equal(namesStore.getName('7777777777@lid'), 'Karthi V');
+
+        // Verify persisted to disk in names.json
+        const diskNames = JSON.parse(fs.readFileSync(NAMES_FILE, 'utf-8'));
+        assert.equal(diskNames['7777777777@lid']?.name, 'Karthi V');
+        assert.equal(diskNames['7777777777@lid']?.pn, '14085557777@s.whatsapp.net');
+        assert.equal(diskNames['6666666666@lid']?.name, 'Vicky Sharma');
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        groupsConfig.isGroupAllowed = origIsGroupAllowed;
+        groupsConfig.getGroupConfig = origGetGroupConfig;
+        if (origMetaA) metaCache.set(GROUP_A, origMetaA);
+        else metaCache.delete(GROUP_A);
+        if (origMetaB) metaCache.set(GROUP_B, origMetaB);
+        else metaCache.delete(GROUP_B);
+        if (origGroupARaw !== null && groupAFile) fs.writeFileSync(groupAFile, origGroupARaw);
+        else if (groupAFile && fs.existsSync(groupAFile)) fs.unlinkSync(groupAFile);
+        if (origGroupBRaw !== null && groupBFile) fs.writeFileSync(groupBFile, origGroupBRaw);
+        else if (groupBFile && fs.existsSync(groupBFile)) fs.unlinkSync(groupBFile);
+        if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+        else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+        namesStore.reload();
       }
     });
   });
