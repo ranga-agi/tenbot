@@ -5,6 +5,7 @@ const path = require('path');
 
 const {
   parseMatchupsArgs,
+  buildCompactWeatherData,
   buildMatchupsCardData,
   renderMatchupsInfographic,
   formatMatchupsCaption,
@@ -21,6 +22,33 @@ const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function isValidPng(buf) {
   return Buffer.isBuffer(buf) && buf.length > 500 && buf.subarray(0, 8).equals(PNG_SIG);
+}
+
+function makeSampleWeatherView() {
+  return {
+    locationLabel: 'San Jose, CA',
+    timezone: 'America/Los_Angeles',
+    verdict: { label: 'GOOD FOR TENNIS', color: '#22c55e', bg: '#052e16', border: '#16a34a' },
+    summary: {
+      minTemp: 61,
+      maxTemp: 67,
+      maxRainChance: 0,
+      maxWindMph: 5,
+      dominantWindDir: 'NW',
+      wetCourtRisk: false,
+      dewRisk: false,
+      maxHumidity: 54,
+      maxAqi: 22,
+      aqiLabel: 'Good',
+      condition: 'Sunny'
+    },
+    hours: [
+      { hour: 8, temp: 58, rainChance: 0, iconType: 'partly_cloudy', inPlayWindow: false },
+      { hour: 9, temp: 61, rainChance: 0, iconType: 'partly_cloudy', inPlayWindow: true },
+      { hour: 10, temp: 64, rainChance: 0, iconType: 'clear', inPlayWindow: true },
+      { hour: 11, temp: 67, rainChance: 5, iconType: 'clear', inPlayWindow: false }
+    ]
+  };
 }
 
 describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
@@ -82,24 +110,60 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
   });
 
   describe('renderMatchupsInfographic', () => {
-    it('renders singles infographic with Ball Duty highlight and valid PNG bytes', () => {
+    it('renders singles infographic with Ball Duty highlight, SVG streak icon, and no legacy top-right bubbles', () => {
       const chatId = 'test_card_singles@g.us';
       const schedule = generateMatchups(['Alice Smith', 'Bob Jones'], { chatId });
       const data = buildMatchupsCardData(schedule, {
         chatId,
         headerText: 'Sunday 9 AM',
-        ratingMap: new Map([['alice smith', 3.75], ['bob jones', 3.55]])
+        ratingMap: new Map([['alice smith', 3.75], ['bob jones', 3.55]]),
+        streaksMap: new Map([['alice smith', { matchWinStreak: 4 }]])
       });
       const res = renderMatchupsInfographic(data);
 
       assert.ok(isValidPng(res.buffer));
       assert.match(res.svg, /Singles Matchup/);
       assert.match(res.svg, /Ball Duty:/);
-      assert.match(res.svg, /30-DAY FAIR BALL ROTATION/);
+      assert.match(res.svg, /Hot Streak: Alice W4/);
+      assert.doesNotMatch(res.svg, /🔥/);
+      assert.doesNotMatch(res.svg, /30-DAY FAIR BALL ROTATION/);
+      assert.doesNotMatch(res.svg, />SINGLES MATCH</);
       assert.match(res.svg, /1 New Can/);
       // Must NOT expose individual numeric ratings
       assert.doesNotMatch(res.svg, /3\.75/);
       assert.doesNotMatch(res.svg, /3\.55/);
+    });
+
+    it('renders compact header weather card to the right of the title without increasing height', () => {
+      const chatId = 'test_card_weather@g.us';
+      const schedule = generateMatchups(['Alice', 'Bob', 'Charlie', 'Dave'], { chatId });
+      const baseRes = renderMatchupsInfographic(schedule, { chatId, headerText: 'Saturday 9:00 AM' });
+      const weatherRes = renderMatchupsInfographic(schedule, {
+        chatId,
+        headerText: 'Saturday 9:00 AM',
+        weather: makeSampleWeatherView()
+      });
+
+      assert.ok(isValidPng(weatherRes.buffer));
+      // Compact weather card keeps canvas height identical
+      const baseH = baseRes.svg.match(/viewBox="0 0 1200 (\d+)"/)[1];
+      const weatherH = weatherRes.svg.match(/viewBox="0 0 1200 (\d+)"/)[1];
+      assert.equal(weatherH, baseH);
+
+      assert.match(weatherRes.svg, /COURT WEATHER/);
+      assert.match(weatherRes.svg, /GOOD FOR TENNIS/);
+      assert.match(weatherRes.svg, /61°F.*64°F/);
+      assert.match(weatherRes.svg, /Sunny • 5 mph NW • RH 54%/);
+      assert.match(weatherRes.svg, /Courts: Dry/);
+      assert.match(weatherRes.svg, /AQI 22 • Good/);
+      assert.match(weatherRes.svg, /0% Precip/);
+      assert.match(weatherRes.svg, /9:00 AM/);
+      assert.match(weatherRes.svg, /SET 1/);
+      assert.match(weatherRes.svg, /10:00 AM/);
+      assert.match(weatherRes.svg, /SET 2/);
+      assert.match(weatherRes.svg, /11:00 AM/);
+      assert.doesNotMatch(weatherRes.svg, /DOUBLES ROTATION/);
+      assert.doesNotMatch(weatherRes.svg, /30-DAY FAIR BALL ROTATION/);
     });
 
     it('renders 1-, 3-, and 4-court doubles infographics cleanly with Set 1 Ball Duty and Set 2 clean rotation', () => {
@@ -130,6 +194,115 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
         assert.match(res.svg, /!matchups --text/);
         assert.match(res.svg, /Booked by Player 1/);
       }
+    });
+  });
+
+  describe('buildCompactWeatherData & sendMatchupsAnnouncement weather integration', () => {
+    it('extracts SET 1 / SET 2 / END slots and wet-court/dew alerts accurately', () => {
+      const wetView = makeSampleWeatherView();
+      wetView.verdict = { label: 'WET COURT RISK', color: '#fbbf24', bg: '#451a03', border: '#d97706' };
+      wetView.summary.wetCourtRisk = true;
+      wetView.summary.dryEtaText = 'Dry ~10:30 AM';
+      wetView.summary.maxRainChance = 35;
+
+      const compact = buildCompactWeatherData(wetView);
+      assert.equal(compact.startTemp, 61);
+      assert.equal(compact.endTemp, 64);
+      assert.equal(compact.slots.length, 3);
+      assert.deepEqual(compact.slots.map((s) => s.tag), ['SET 1', 'SET 2', 'END']);
+      assert.equal(compact.chips[0].text, 'Dry ~10:30 AM');
+      assert.equal(compact.chips[2].text, '35% Precip');
+    });
+
+    it('fetches play-window weather via fetchImpl and falls back gracefully if weather fails', async () => {
+      const chatId = 'test_announce_weather@g.us';
+      const schedule = generateMatchups(['Alice', 'Bob', 'Charlie', 'Dave'], { chatId });
+      const sent = [];
+      const mockSock = {
+        user: { id: 'bot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => {
+          sent.push({ jid, content });
+          return { key: { id: `m_${sent.length}` } };
+        }
+      };
+
+      const times = [];
+      const temps = [];
+      const codes = [];
+      const rains = [];
+      const winds = [];
+      const dirs = [];
+      const hums = [];
+      const aqiTimes = [];
+      const aqiVals = [];
+      for (const date of ['2026-12-14', '2026-12-15']) {
+        for (let h = 0; h < 24; h++) {
+          const ts = `${date}T${String(h).padStart(2, '0')}:00`;
+          times.push(ts);
+          temps.push(55 + (h >= 9 && h <= 11 ? h - 3 : 0));
+          codes.push(h === 9 ? 2 : 0);
+          rains.push(0);
+          winds.push(6);
+          dirs.push(315);
+          hums.push(50);
+          aqiTimes.push(ts);
+          aqiVals.push(24);
+        }
+      }
+
+      const mockFetch = async (url) => {
+        const u = String(url);
+        if (u.includes('air-quality-api.open-meteo.com')) {
+          return {
+            ok: true,
+            json: async () => ({ hourly: { time: aqiTimes, us_aqi: aqiVals } })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            timezone: 'America/Los_Angeles',
+            hourly: {
+              time: times,
+              temperature_2m: temps,
+              apparent_temperature: temps,
+              precipitation_probability: rains,
+              precipitation: rains,
+              weather_code: codes,
+              wind_speed_10m: winds,
+              wind_gusts_10m: winds,
+              wind_direction_10m: dirs,
+              relative_humidity_2m: hums,
+              dew_point_2m: temps.map((t) => t - 12),
+              uv_index: temps.map(() => 3),
+              cloud_cover: temps.map(() => 10)
+            }
+          })
+        };
+      };
+
+      const okRes = await sendMatchupsAnnouncement(mockSock, chatId, schedule, {
+        headerText: 'Today 9 AM',
+        weatherLocation: '37.2654, -122.0230',
+        now: new Date('2026-12-14T08:00:00-08:00'),
+        fetchImpl: mockFetch
+      });
+      assert.equal(okRes.mode, 'image');
+      assert.ok(isValidPng(okRes.image));
+      assert.match(okRes.svg, /COURT WEATHER/);
+      assert.match(okRes.svg, /61°F.*62°F/);
+      assert.match(okRes.svg, /AQI 24/);
+
+      // Failing weather fetch still sends infographic cleanly without crashing
+      const failRes = await sendMatchupsAnnouncement(mockSock, chatId, schedule, {
+        headerText: 'Today 9 AM',
+        weatherLocation: '37.2654, -122.0230',
+        now: new Date('2026-12-14T08:00:00-08:00'),
+        fetchImpl: async () => { throw new Error('network down'); }
+      });
+      assert.equal(failRes.mode, 'image');
+      assert.ok(isValidPng(failRes.image));
+      assert.doesNotMatch(failRes.svg, /COURT WEATHER/);
     });
   });
 
