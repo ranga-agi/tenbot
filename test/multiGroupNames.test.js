@@ -11,7 +11,14 @@ const groupSync = require('../lib/groupSync');
 const tennisRecord = require('../lib/tennisRecord');
 const stats = require('../lib/stats');
 const { getGroupMetadataCache } = require('../lib/commands/groupCommands');
-const { handlePlayerCommand, knownPlayers } = require('../lib/commands/player');
+const {
+  handlePlayerCommand,
+  executePlayerTool,
+  knownPlayers,
+  handleScoreCommand,
+  handleReportScore,
+  handleFreeformScore
+} = require('../lib/commands/player');
 const { matchScvccPlayerToGroupMember } = require('../lib/commands/poll/courts');
 const { isSamePlayerName } = require('../lib/commands/lineupCommands');
 
@@ -488,5 +495,133 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     const queryBoth = await handlePlayerCommand(adminSock, '!alias Alice', group1Jid, 'AdminBob', 'admin1@lid');
     assert.match(queryBoth, /Alice Smith/);
     assert.match(queryBoth, /Alice Jones-Two/);
+  });
+
+  it('does not pick up another group player LID, name, or rating when reporting or editing scores', async () => {
+    const scoreFile1 = stats.getScoresFilePath(group1Jid);
+    const scoreFile2 = stats.getScoresFilePath(group2Jid);
+    try { if (fs.existsSync(scoreFile1)) fs.unlinkSync(scoreFile1); } catch (_) {}
+    try { if (fs.existsSync(scoreFile2)) fs.unlinkSync(scoreFile2); } catch (_) {}
+
+    try {
+      groupsConfig.addGroup(group1Jid, { name: group1Name });
+      groupsConfig.addGroup(group2Jid, { name: group2Name });
+
+      namesStore.setName('p1@lid', 'Pramod', [], '14155556001@s.whatsapp.net', 'Pramod One');
+      namesStore.setName('a1@lid', 'Alex', [], '14155556002@s.whatsapp.net', 'Alex One');
+      namesStore.setName('sam_g2@lid', 'Sam', ['Sammy'], '14155556999@s.whatsapp.net', 'Sam Outside');
+      namesStore.setName('bob_g2@lid', 'Bob', ['Bobby'], '14155556998@s.whatsapp.net', 'Bob Outside');
+
+      namesStore.setGroupMembers(group1Jid, [
+        { id: '14155556001@s.whatsapp.net', lid: 'p1@lid', name: 'Pramod' },
+        { id: '14155556002@s.whatsapp.net', lid: 'a1@lid', name: 'Alex' }
+      ]);
+      namesStore.setGroupMembers(group2Jid, [
+        { id: '14155556999@s.whatsapp.net', lid: 'sam_g2@lid', name: 'Sam' },
+        { id: '14155556998@s.whatsapp.net', lid: 'bob_g2@lid', name: 'Bob' }
+      ]);
+
+      assert.deepEqual(namesStore.load()['sam_g2@lid'].groups, [group2Jid]);
+      assert.deepEqual(namesStore.load()['bob_g2@lid'].groups, [group2Jid]);
+
+      ratings.setRating('p1@lid', 3.5, { jid: 'p1@lid', chatId: group1Jid });
+      ratings.setRating('a1@lid', 3.5, { jid: 'a1@lid', chatId: group1Jid });
+      ratings.setRating('sam_g2@lid', 4.2, { jid: 'sam_g2@lid', chatId: group2Jid });
+      ratings.setRating('bob_g2@lid', 4.4, { jid: 'bob_g2@lid', chatId: group2Jid });
+
+      // (a) With live groupMemberships populated:
+      // knownPlayers(group1Jid) and freeform score detection must NOT know Group 2 players or aliases
+      const kp1Live = knownPlayers(group1Jid);
+      assert.equal(kp1Live.has('sam'), false);
+      assert.equal(kp1Live.has('sammy'), false);
+      assert.equal(kp1Live.has('sam outside'), false);
+      const freeformReplyBefore = handleFreeformScore(
+        ['Pramod beat Sam 6-4', 'Pramod beat Sammy 6-4'],
+        group1Jid,
+        'Pramod',
+        new Map(),
+        null,
+        { senderJid: 'p1@lid' }
+      );
+      assert.equal(freeformReplyBefore, null);
+      assert.equal(stats.loadGroupScores(group1Jid).length, 0);
+
+      // !score with a plain name matching a Group 2 player must NOT resolve to sam_g2@lid or mutate 4.20
+      const cmdReply = handleScoreCommand('!score Pramod vs Sam 6-4', group1Jid);
+      assert.match(cmdReply, /Recorded: Pramod vs Sam \(6-4\)/);
+
+      const g1ScoresAfterCmd = stats.loadGroupScores(group1Jid);
+      assert.equal(g1ScoresAfterCmd.length, 1);
+      assert.deepEqual(g1ScoresAfterCmd[0].winners, ['p1@lid']);
+      assert.deepEqual(g1ScoresAfterCmd[0].losers, ['Sam']);
+      assert.equal(g1ScoresAfterCmd[0].loser, 'Sam');
+      const samChangeCmd = g1ScoresAfterCmd[0].ratingChanges.find((c) => c.name === 'Sam');
+      assert.ok(samChangeCmd);
+      assert.equal(samChangeCmd.id, undefined);
+      assert.equal(ratings.load().players['sam_g2@lid'].rating, 4.2);
+
+      // Tool-style handleReportScore using Group 2 alias "Sammy"
+      const reportReply = handleReportScore({
+        chatId: group1Jid,
+        sender: 'Pramod',
+        senderJid: 'p1@lid',
+        side1: 'Pramod',
+        side2: 'Sammy',
+        score: '6-3'
+      });
+      assert.match(reportReply, /Recorded: Pramod vs Sammy \(6-3\)/);
+      const g1ScoresAfterReport = stats.loadGroupScores(group1Jid);
+      assert.equal(g1ScoresAfterReport.length, 2);
+      assert.deepEqual(g1ScoresAfterReport[1].losers, ['Sammy']);
+      assert.equal(g1ScoresAfterReport[1].ratingChanges.some((c) => c.id === 'sam_g2@lid'), false);
+      assert.equal(ratings.load().players['sam_g2@lid'].rating, 4.2);
+
+      // !editscore #1 in Group 1 must also never pick up sam_g2@lid
+      const adminSock = {
+        groupMetadata: async () => ({
+          participants: [
+            { id: '14155556001@s.whatsapp.net', lid: 'p1@lid', admin: 'admin' },
+            { id: '14155556002@s.whatsapp.net', lid: 'a1@lid', admin: null }
+          ]
+        })
+      };
+      const editReply = await handlePlayerCommand(adminSock, '!editscore #1 Pramod vs Sammy 6-2', group1Jid, 'Pramod', 'p1@lid');
+      assert.match(editReply, /Updated match score/);
+      const latestAfterEdit = stats.loadGroupScores(group1Jid)[1];
+      assert.deepEqual(latestAfterEdit.losers, ['Sammy']);
+      assert.equal(latestAfterEdit.ratingChanges.some((c) => c.id === 'sam_g2@lid'), false);
+      assert.equal(ratings.load().players['sam_g2@lid'].rating, 4.2);
+
+      // (b) With live groupMemberships cleared (simulating startup init queries timeout or DM --group)
+      namesStore.getAllGroupMemberships().clear();
+
+      const kp1Persisted = knownPlayers(group1Jid);
+      assert.equal(kp1Persisted.has('bob'), false);
+      assert.equal(kp1Persisted.has('bobby'), false);
+      assert.equal(kp1Persisted.has('bob outside'), false);
+      assert.equal(kp1Persisted.has('sam outside'), false);
+
+      const cmdReplyNoMem = handleScoreCommand('!score Alex vs Bob 6-4', group1Jid);
+      assert.match(cmdReplyNoMem, /Recorded: Alex vs Bob \(6-4\)/);
+      const g1ScoresNoMem = stats.loadGroupScores(group1Jid);
+      assert.equal(g1ScoresNoMem.length, 3);
+      assert.deepEqual(g1ScoresNoMem[2].winners, ['a1@lid']);
+      assert.deepEqual(g1ScoresNoMem[2].losers, ['Bob']);
+      assert.equal(g1ScoresNoMem[2].ratingChanges.some((c) => c.id === 'bob_g2@lid'), false);
+      assert.equal(ratings.load().players['bob_g2@lid'].rating, 4.4);
+      assert.equal(ratings.load().players['sam_g2@lid'].rating, 4.2);
+
+      // !ratings and get_ratings tool for Bob/Sam in Group 1 must NOT leak Group 2 players' ratings (4.20 / 4.40)
+      const ratingsListG1 = await handlePlayerCommand(adminSock, '!ratings', group1Jid, 'Pramod', 'p1@lid');
+      assert.doesNotMatch(ratingsListG1, /4\.20/);
+      assert.doesNotMatch(ratingsListG1, /4\.40/);
+      const ratingsSamG1 = await executePlayerTool(adminSock, 'get_ratings', { player: 'Sam' }, 'Pramod', 'p1@lid', group1Jid);
+      assert.doesNotMatch(ratingsSamG1, /4\.20/);
+      const ratingsBobG1 = await executePlayerTool(adminSock, 'get_ratings', { player: 'Bob' }, 'Pramod', 'p1@lid', group1Jid);
+      assert.doesNotMatch(ratingsBobG1, /4\.40/);
+    } finally {
+      try { if (fs.existsSync(scoreFile1)) fs.unlinkSync(scoreFile1); } catch (_) {}
+      try { if (fs.existsSync(scoreFile2)) fs.unlinkSync(scoreFile2); } catch (_) {}
+    }
   });
 });
