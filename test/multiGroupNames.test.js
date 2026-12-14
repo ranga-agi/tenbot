@@ -173,10 +173,14 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     await groupSync.syncGroupMembership(mockSock);
 
     assert.deepEqual(namesStore.getGroupsForPlayer('shared@lid').sort(), [group1Jid, group2Jid].sort());
-    // Global names.json should NOT store inline groups
-    assert.equal(namesStore.load()['shared@lid'].groups, undefined);
-    assert.equal(namesStore.load()['g1only@lid'].groups, undefined);
-    assert.equal(namesStore.load()['g2only@lid'].groups, undefined);
+    // Global names.json should store groups list as array of group JIDs
+    assert.deepEqual([...namesStore.load()['shared@lid'].groups].sort(), [group1Jid, group2Jid].sort());
+    assert.deepEqual(namesStore.load()['g1only@lid'].groups, [group1Jid]);
+    assert.deepEqual(namesStore.load()['g2only@lid'].groups, [group2Jid]);
+    const diskNamesBeforeRemoval = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
+    assert.deepEqual([...diskNamesBeforeRemoval['shared@lid'].groups].sort(), [group1Jid, group2Jid].sort());
+    assert.deepEqual(diskNamesBeforeRemoval['g1only@lid'].groups, [group1Jid]);
+    assert.deepEqual(diskNamesBeforeRemoval['g2only@lid'].groups, [group2Jid]);
 
     // Per-group files store membership with compact {} when no group aliases exist
     const g1File = namesStore.getGroupFilePath(group1Jid);
@@ -205,6 +209,9 @@ describe('Multi-group names isolation and persisted group metadata', () => {
       'g1only@lid': {}
     });
     assert.deepEqual(namesStore.getGroupsForPlayer('shared@lid'), [group1Jid]);
+    assert.deepEqual(namesStore.load()['shared@lid'].groups, [group1Jid]);
+    const diskNamesAfterRemoval = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
+    assert.deepEqual(diskNamesAfterRemoval['shared@lid'].groups, [group1Jid]);
   });
 
   it('scopes !aliases, knownPlayers, SCVCC lookup, and stats canonicalization per group', async () => {
@@ -297,7 +304,7 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     assert.match(addG1, /Added alias "Coach" for player "Pramod" \(this group only\)/);
     const p1Entry = namesStore.load()['p1@lid'];
     assert.deepEqual(p1Entry.aliases, []);
-    assert.equal(p1Entry.groups, undefined);
+    assert.deepEqual([...p1Entry.groups].sort(), [group1Jid, group2Jid].sort());
     assert.deepEqual(namesStore.getGroupAliases('p1@lid', group1Jid), ['Coach']);
     const g1OnDisk = JSON.parse(fs.readFileSync(namesStore.getGroupFilePath(group1Jid), 'utf8'));
     assert.deepEqual(g1OnDisk['p1@lid'], { aliases: ['Coach'] });
@@ -360,10 +367,10 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     fs.writeFileSync(namesFile, JSON.stringify(raw, null, 2));
     namesStore.reload();
 
-    // Legacy inline groups fields stripped from names.json
+    // Legacy inline groups normalized to group JID arrays on names.json while migrating aliases to per-group files
     const migratedGlobal = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
-    assert.equal(migratedGlobal['legacy1@lid'].groups, undefined);
-    assert.equal(migratedGlobal['legacy2@lid'].groups, undefined);
+    assert.deepEqual([...migratedGlobal['legacy1@lid'].groups].sort(), [group1Jid, group2Jid].sort());
+    assert.deepEqual(migratedGlobal['legacy2@lid'].groups, [group1Jid]);
 
     // Per-group files populated cleanly
     assert.deepEqual(JSON.parse(fs.readFileSync(namesStore.getGroupFilePath(group1Jid), 'utf8')), {
@@ -375,6 +382,46 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     });
     assert.deepEqual(namesStore.getGroupsForPlayer('legacy1@lid').sort(), [group1Jid, group2Jid].sort());
     assert.equal(namesStore.findIdByNameOrAlias('Leg2', group1Jid)?.id, 'legacy2@lid');
+  });
+
+  it('keeps entry.groups in names.json synced across add/remove/syncAllowedGroups/reload/migration', () => {
+    // 1. Entries initialized with groups: []
+    namesStore.setName('p10@lid', 'PlayerTen', [], '14155559010@s.whatsapp.net', 'Player Ten');
+    assert.deepEqual(namesStore.load()['p10@lid'].groups, []);
+
+    // 2. addGroupMember / addGroupToEntry / removeGroupMember / removeGroupFromEntry keep entry.groups synced
+    namesStore.addGroupMember(group1Jid, { id: '14155559010@s.whatsapp.net', lid: 'p10@lid', name: 'PlayerTen' });
+    assert.deepEqual(namesStore.load()['p10@lid'].groups, [group1Jid]);
+    namesStore.addGroupToEntry('p10@lid', group2Jid);
+    assert.deepEqual([...namesStore.load()['p10@lid'].groups].sort(), [group1Jid, group2Jid].sort());
+
+    namesStore.removeGroupMember(group1Jid, 'p10@lid');
+    assert.deepEqual(namesStore.load()['p10@lid'].groups, [group2Jid]);
+
+    // 3. Reload backfills entry.groups from data/names/<group>.json when missing on disk
+    const rawWithoutGroups = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
+    delete rawWithoutGroups['p10@lid'].groups;
+    fs.writeFileSync(namesFile, JSON.stringify(rawWithoutGroups, null, 2));
+    namesStore.reload();
+    assert.deepEqual(namesStore.load()['p10@lid'].groups, [group2Jid]);
+    const diskAfterBackfill = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
+    assert.deepEqual(diskAfterBackfill['p10@lid'].groups, [group2Jid]);
+
+    // 4. syncAllowedGroups prunes disallowed groups from entry.groups
+    namesStore.addGroupToEntry('p10@lid', group1Jid);
+    namesStore.syncAllowedGroups([group1Jid]);
+    assert.deepEqual(namesStore.load()['p10@lid'].groups, [group1Jid]);
+
+    // 5. setMapping migrates groups from PN entry into LID entry
+    namesStore.setName('14155559011@s.whatsapp.net', 'PnUser');
+    namesStore.addGroupToEntry('14155559011@s.whatsapp.net', group2Jid);
+    namesStore.setMapping('p11@lid', '14155559011@s.whatsapp.net', 'PnUser');
+    assert.equal(namesStore.load()['14155559011@s.whatsapp.net'], undefined);
+    assert.deepEqual(namesStore.load()['p11@lid'].groups, [group2Jid]);
+
+    // 6. removeGroupFromEntry removes group from entry.groups
+    namesStore.removeGroupFromEntry('p11@lid', group2Jid);
+    assert.deepEqual(namesStore.load()['p11@lid'].groups, []);
   });
 
   it('warns on same-group name ambiguity for !setalias, !deletealias, !setfullname while allowing self and full-name targeting', async () => {
