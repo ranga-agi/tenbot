@@ -1256,4 +1256,195 @@ describe('ratings', () => {
       }
     });
   });
+
+  describe("!refreshratings --group support", () => {
+    const fs = require("node:fs");
+    const { GROUPS_FILE } = require("../lib/paths");
+    const groupsConfig = require("../lib/groupsConfig");
+    const namesStore = require("../lib/names");
+    const ratings = require("../lib/ratings");
+    const tennisRecord = require("../lib/tennisRecord");
+    const { handlePlayerCommand } = require("../lib/commands/player");
+    const { getGroupMetadataCache } = require("../lib/commands/groupCommands");
+
+    it("supports --group and --all --group from DM, enforces target group admin, and scopes refresh to group members", async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+
+      const groupA = "120363000000081111@g.us";
+      const groupB = "120363000000082222@g.us";
+      const disabledGroup = "120363000000083333@g.us";
+      const adminALid = "81111000000001@lid";
+      const superLid = "89999000000000@lid";
+      const playerALid = "81111000000002@lid";
+      const playerBLid = "82222000000001@lid";
+      const playerBPausedLid = "82222000000002@lid";
+
+      const metaCache = getGroupMetadataCache();
+      const origMetaA = metaCache.get(groupA);
+      const origMetaB = metaCache.get(groupB);
+      const origMetaDis = metaCache.get(disabledGroup);
+
+      const fetched = [];
+      tennisRecord.config.isEnabled = () => true;
+      tennisRecord.fetchTennisRecordRating = async (name) => {
+        fetched.push(name);
+        return {
+          success: true,
+          tennisRecord: true,
+          rating: 4.15,
+          profileUrl: `https://example.com/${encodeURIComponent(name)}`,
+          location: "San Jose, CA"
+        };
+      };
+      groupsConfig.isSuperAdmin = (jid) => jid === superLid;
+
+      const sock = {
+        groupFetchAllParticipating: async () => ({
+          [groupA]: {
+            id: groupA,
+            subject: "Morning Group A",
+            participants: [
+              { id: "14085550001@s.whatsapp.net", lid: adminALid, admin: "admin" },
+              { id: "14085550002@s.whatsapp.net", lid: playerALid, admin: null }
+            ]
+          },
+          [groupB]: {
+            id: groupB,
+            subject: "Evening Group B",
+            participants: [
+              { id: "14085550003@s.whatsapp.net", lid: playerBLid, admin: null },
+              { id: "14085550004@s.whatsapp.net", lid: playerBPausedLid, admin: null }
+            ]
+          },
+          [disabledGroup]: {
+            id: disabledGroup,
+            subject: "Casual Disabled Group",
+            participants: [
+              { id: "14085550001@s.whatsapp.net", lid: adminALid, admin: "admin" }
+            ]
+          }
+        }),
+        groupMetadata: async (gid) => {
+          const all = await sock.groupFetchAllParticipating();
+          return all[gid];
+        }
+      };
+
+      try {
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true },
+          groups: {
+            [groupA]: { name: "Morning Group A", tennisRecordEnabled: true },
+            [groupB]: { name: "Evening Group B", tennisRecordEnabled: true },
+            [disabledGroup]: { name: "Casual Disabled Group", tennisRecordEnabled: false }
+          }
+        });
+
+        namesStore.save({
+          [adminALid]: { name: "Admin A", fullName: "Admin A", groups: { [groupA]: {}, [disabledGroup]: {} } },
+          [playerALid]: { name: "Alice Group A", fullName: "Alice Group A", groups: { [groupA]: {} } },
+          [playerBLid]: { name: "Bob Group B", fullName: "Bob Group B", groups: { [groupB]: {} } },
+          [playerBPausedLid]: { name: "Paused Group B", fullName: "Paused Group B", groups: { [groupB]: {} } }
+        });
+
+        const data = ratings.load();
+        data.players = {
+          [playerALid]: { rating: 3.5, locallyModified: false, tennisRecord: true, lastRefreshedAt: "2020-01-01T00:00:00.000Z" },
+          [playerBLid]: { rating: 3.5, locallyModified: false, tennisRecord: true, lastRefreshedAt: "2020-01-01T00:00:00.000Z" },
+          [playerBPausedLid]: { rating: 3.5, locallyModified: false, tennisRecord: false, lastRefreshedAt: "2020-01-01T00:00:00.000Z" }
+        };
+
+        // 1. DM with --group="Morning Group A" refreshes only Group A members
+        const dmGroupARes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --group="Morning Group A"',
+          adminALid,
+          "Admin A",
+          adminALid
+        );
+        assert.match(dmGroupARes, /Checked 1 player\(s\) in \*Morning Group A\* on TennisRecord\.com: updated 1 rating\(s\)/);
+        assert.deepEqual(fetched, ["Alice Group A"]);
+        assert.equal(data.players[playerALid].rating, 4.15);
+        assert.equal(data.players[playerBLid].rating, 3.5);
+
+        // 2. Group A admin (not superadmin) cannot target Group B via --group
+        fetched.length = 0;
+        const unauthorizedRes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --group="Evening Group B"',
+          adminALid,
+          "Admin A",
+          adminALid
+        );
+        assert.match(unauthorizedRes, /Only group admins or the bot superadmin can use !refreshratings for "Evening Group B"/);
+        assert.equal(fetched.length, 0);
+
+        // 3. Superadmin can run !refreshratings --all --group="Evening Group B" to refresh + unpause only Group B
+        const dmGroupBAllRes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --all --group="Evening Group B"',
+          superLid,
+          "SuperAdmin",
+          superLid
+        );
+        assert.match(dmGroupBAllRes, /Checked 2 player\(s\) in \*Evening Group B\* on TennisRecord\.com: updated 2 rating\(s\)/);
+        assert.deepEqual(fetched.sort(), ["Bob Group B", "Paused Group B"]);
+        assert.equal(data.players[playerBLid].rating, 4.15);
+        assert.equal(data.players[playerBPausedLid].rating, 4.15);
+        assert.equal(data.players[playerBPausedLid].tennisRecord, true);
+
+        // 4. Using --group inside a group chat is rejected cleanly
+        const inGroupFlagRes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --group="Evening Group B"',
+          groupA,
+          "Admin A",
+          adminALid
+        );
+        assert.match(inGroupFlagRes, /--group option can only be used when sending commands in a direct message/i);
+
+        // 5. Targeting a group with TennisRecord disabled informs cleanly
+        const disabledGroupRes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --group="Casual Disabled Group"',
+          adminALid,
+          "Admin A",
+          adminALid
+        );
+        assert.match(disabledGroupRes, /TennisRecord rating fetches are disabled for \*Casual Disabled Group\*/);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        if (origMetaA) metaCache.set(groupA, origMetaA); else metaCache.delete(groupA);
+        if (origMetaB) metaCache.set(groupB, origMetaB); else metaCache.delete(groupB);
+        if (origMetaDis) metaCache.set(disabledGroup, origMetaDis); else metaCache.delete(disabledGroup);
+
+        for (const cg of [groupA, groupB, disabledGroup]) {
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        const reloadedRatings = ratings.loadFromDisk();
+        ratings.load().players = reloadedRatings.players;
+
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+  });
 });

@@ -251,6 +251,7 @@ describe('help', () => {
       assert.match(helpText('courts', dmAdminCaps), /--group=/);
       assert.match(helpText('reset', dmAdminCaps), /--group=/);
       assert.match(helpText('modifycourt', dmAdminCaps), /--group=/);
+      assert.match(helpText('ratings', dmAdminCaps), /!refreshratings .*--group=/);
       assert.match(helpText('groups', dmAdminCaps), /Unknown command/);
 
       const dmMemberCaps = {
