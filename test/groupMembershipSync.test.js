@@ -388,6 +388,123 @@ describe('Group Membership Synchronization', () => {
       assert.ok(ratings.load().players['charlie@lid']);
       assert.ok(playerActivity.load(allowedGroupJid)['charlie@lid']);
     });
+
+    it('does NOT wipe other allowed groups when running single-group syncGroupMembership(sock, targetGroupId)', async () => {
+      groupsConfig.addGroup(secondAllowedGroupJid, { name: secondAllowedGroupName });
+
+      namesStore.setName('emt1@lid', 'EMT Player', [], '14085550101@s.whatsapp.net', 'EMT Player');
+      ratings.setRating('emt1@lid', 3.85, { name: 'EMT Player' });
+      playerActivity.addPlayerActivity('emt1@lid', secondAllowedGroupJid, 'EMT Player');
+
+      namesStore.setName('bot1@lid', 'Bot Player', [], '14085550102@s.whatsapp.net', 'Bot Player');
+      ratings.setRating('bot1@lid', 3.45, { name: 'Bot Player' });
+      playerActivity.addPlayerActivity('bot1@lid', allowedGroupJid, 'Bot Player');
+
+      const mockSingleGroupSock = {
+        groupMetadata: async (jid) => {
+          if (jid === allowedGroupJid) {
+            return {
+              id: allowedGroupJid,
+              subject: allowedGroupName,
+              participants: [
+                { id: '14085550102@s.whatsapp.net', lid: 'bot1@lid', name: 'Bot Player' }
+              ]
+            };
+          }
+          return null;
+        }
+      };
+
+      // Case 1: secondAllowedGroupJid has not even been synced in memory yet -> must preserve emt1@lid
+      await groupSync.syncGroupMembership(mockSingleGroupSock, allowedGroupJid);
+      assert.ok(namesStore.getName('emt1@lid'));
+      assert.equal(ratings.load().players['emt1@lid']?.rating, 3.85);
+
+      // Case 2: secondAllowedGroupJid IS synced in memory -> still preserves emt1@lid while removing departed bot-only member
+      namesStore.setGroupMembers(secondAllowedGroupJid, [
+        { id: '14085550101@s.whatsapp.net', lid: 'emt1@lid', name: 'EMT Player' }
+      ]);
+      namesStore.setName('departedbot@lid', 'Departed Bot', [], '14085550109@s.whatsapp.net', 'Departed Bot');
+      ratings.setRating('departedbot@lid', 3.2, { name: 'Departed Bot' });
+      playerActivity.addPlayerActivity('departedbot@lid', allowedGroupJid, 'Departed Bot');
+
+      await groupSync.syncGroupMembership(mockSingleGroupSock, allowedGroupJid);
+      assert.ok(namesStore.getName('emt1@lid'));
+      assert.equal(ratings.load().players['emt1@lid']?.rating, 3.85);
+      assert.equal(namesStore.getName('departedbot@lid'), null);
+      assert.equal(ratings.load().players['departedbot@lid'], undefined);
+      assert.equal(playerActivity.load(allowedGroupJid)['departedbot@lid'], undefined);
+
+      groupsConfig.removeGroup(secondAllowedGroupJid);
+    });
+
+    it('skips global pruning in multi-group sync if metadata fails for any allowed group', async () => {
+      groupsConfig.addGroup(secondAllowedGroupJid, { name: secondAllowedGroupName });
+
+      namesStore.setName('emt2@lid', 'EMT Keep', [], '14085550201@s.whatsapp.net', 'EMT Keep');
+      ratings.setRating('emt2@lid', 3.9, { name: 'EMT Keep' });
+      namesStore.setName('bot2@lid', 'Bot Keep', [], '14085550202@s.whatsapp.net', 'Bot Keep');
+      ratings.setRating('bot2@lid', 3.4, { name: 'Bot Keep' });
+
+      const mockPartialFailSock = {
+        groupFetchAllParticipating: async () => ({
+          [allowedGroupJid]: {
+            id: allowedGroupJid,
+            subject: allowedGroupName,
+            participants: [{ id: '14085550202@s.whatsapp.net', lid: 'bot2@lid', name: 'Bot Keep' }]
+          }
+        }),
+        groupMetadata: async (jid) => {
+          if (jid === allowedGroupJid) {
+            return {
+              id: allowedGroupJid,
+              subject: allowedGroupName,
+              participants: [{ id: '14085550202@s.whatsapp.net', lid: 'bot2@lid', name: 'Bot Keep' }]
+            };
+          }
+          throw new Error('Timed Out');
+        }
+      };
+
+      await groupSync.syncGroupMembership(mockPartialFailSock);
+      assert.ok(namesStore.getName('emt2@lid'));
+      assert.equal(ratings.load().players['emt2@lid']?.rating, 3.9);
+
+      groupsConfig.removeGroup(secondAllowedGroupJid);
+    });
+
+    it('preserves PN-keyed and unmapped legacy ratings when WhatsApp exposes @lid with pn: null', async () => {
+      namesStore.setName('mappedlid@lid', 'Mapped Player', [], '14085550301@s.whatsapp.net', 'Mapped Player');
+      const rData = ratings.load();
+      rData.players['14085550301@s.whatsapp.net'] = { rating: 3.75, locallyModified: false, tennisRecord: true };
+      rData.players['14085550302@s.whatsapp.net'] = { rating: 3.65, locallyModified: false, tennisRecord: true };
+      ratings.save();
+
+      const mockLidOnlySock = {
+        groupFetchAllParticipating: async () => ({
+          [allowedGroupJid]: {
+            id: allowedGroupJid,
+            subject: allowedGroupName,
+            participants: [
+              { id: 'mappedlid@lid', lid: 'mappedlid@lid' },
+              { id: 'unmappedlid@lid', lid: 'unmappedlid@lid' }
+            ]
+          }
+        }),
+        groupMetadata: async () => ({
+          id: allowedGroupJid,
+          subject: allowedGroupName,
+          participants: [
+            { id: 'mappedlid@lid', lid: 'mappedlid@lid' },
+            { id: 'unmappedlid@lid', lid: 'unmappedlid@lid' }
+          ]
+        })
+      };
+
+      await groupSync.syncGroupMembership(mockLidOnlySock, allowedGroupJid);
+      assert.equal(ratings.load().players['14085550301@s.whatsapp.net']?.rating, 3.75);
+      assert.equal(ratings.load().players['14085550302@s.whatsapp.net']?.rating, 3.65);
+    });
   });
 
   describe('!syncmembers command', () => {

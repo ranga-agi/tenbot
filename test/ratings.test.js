@@ -1420,6 +1420,20 @@ describe('ratings', () => {
           adminALid
         );
         assert.match(disabledGroupRes, /TennisRecord rating fetches are disabled for \*Casual Disabled Group\*/);
+
+        // 6. Without --all, paused players in target group are reported with a helpful --all hint
+        data.players[playerBLid].tennisRecord = false;
+        data.players[playerBPausedLid].tennisRecord = false;
+        const pausedOnlyRes = await handlePlayerCommand(
+          sock,
+          '!refreshratings --group="Evening Group B"',
+          superLid,
+          "SuperAdmin",
+          superLid
+        );
+        assert.match(pausedOnlyRes, /Checked 0 player\(s\) in \*Evening Group B\* on TennisRecord\.com: updated 0 rating\(s\)/);
+        assert.match(pausedOnlyRes, /2 paused player\(s\) \(`tennisRecord: false`\) were skipped/);
+        assert.match(pausedOnlyRes, /!refreshratings --all --group="Evening Group B"/);
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
         tennisRecord.config.isEnabled = origTrEnabled;
@@ -1444,6 +1458,98 @@ describe('ratings', () => {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
         else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
         groupsConfig.reloadConfig();
+      }
+    });
+  });
+
+  describe("unmigrated PN ratings & !ratings group resolution", () => {
+    it("syncRatingsWithNames preserves unmigrated @s.whatsapp.net ratings when names.json has pn: null", async () => {
+      const fs = require("node:fs");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origFetch = require("../lib/tennisRecord").fetchTennisRecordRating;
+      require("../lib/tennisRecord").fetchTennisRecordRating = async () => ({
+        success: true,
+        tennisRecord: true,
+        rating: 3.5,
+        profileUrl: "https://www.tennisrecord.com/adult/profile.aspx?playername=Test",
+        location: "San Jose, CA"
+      });
+
+      try {
+        namesStore.save({
+          "777000111@lid": { name: "Unmapped Person", fullName: "Unmapped Person", pn: null, aliases: [] }
+        });
+        const data = ratings.load();
+        data.players = {
+          "14085557777@s.whatsapp.net": {
+            rating: 3.88,
+            locallyModified: false,
+            tennisRecord: true
+          },
+          "777000111@lid": {
+            rating: 3.5,
+            locallyModified: false,
+            tennisRecord: true
+          }
+        };
+        ratings.save();
+
+        await ratings.syncRatingsWithNames();
+        assert.equal(ratings.load().players["14085557777@s.whatsapp.net"]?.rating, 3.88);
+      } finally {
+        require("../lib/tennisRecord").fetchTennisRecordRating = origFetch;
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+      }
+    });
+
+    it("formatRatings matches group members via namesStore canonical LID or PN mapping", () => {
+      const fs = require("node:fs");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const { formatRatings } = require("../lib/commands/player/ratings");
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const groupJid = "120363000000099111@g.us";
+
+      try {
+        namesStore.save({
+          "888000111@lid": { name: "PN Group Player", fullName: "PN Group Player", pn: "14085558888@s.whatsapp.net", aliases: [] }
+        });
+        namesStore.setGroupMembers(groupJid, [
+          { id: "14085558888@s.whatsapp.net", name: "PN Group Player" }
+        ]);
+        ratings.load().players = {
+          "888000111@lid": {
+            rating: 3.92,
+            locallyModified: false,
+            tennisRecord: true
+          }
+        };
+
+        const out = formatRatings(groupJid);
+        assert.match(out, /PN Group Player — 3\.92/);
+      } finally {
+        if (namesStore.getAllGroupMemberships) namesStore.getAllGroupMemberships().delete(groupJid);
+        const fp = namesStore.getGroupFilePath(groupJid);
+        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
       }
     });
   });
