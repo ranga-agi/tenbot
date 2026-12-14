@@ -86,6 +86,14 @@ describe('help', () => {
     assert.match(text, /!setslots 9:30am unlimited/);
   });
 
+  it('should gate !help resolvename to admins/superadmins and show group flag options', () => {
+    assert.match(helpText('resolvename', { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false }), /Unknown command/);
+    const adminHelp = helpText('checkname', { isGroup: false, isDM: true, isAdmin: true, isSuperAdmin: false });
+    assert.match(adminHelp, /Inspect Name Resolution \(!resolvename\)/);
+    assert.match(adminHelp, /--group="<groupName>"/);
+    assert.match(helpText(null, { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false }), /!resolvename/);
+  });
+
   it('should return detailed help for "!help checkinactivity" alias', () => {
     const text = helpText('checkinactivity', false);
     assert.match(text, /Inactive Players & Milestone Checks/);

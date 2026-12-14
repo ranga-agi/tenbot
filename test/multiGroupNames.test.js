@@ -624,4 +624,205 @@ describe('Multi-group names isolation and persisted group metadata', () => {
       try { if (fs.existsSync(scoreFile2)) fs.unlinkSync(scoreFile2); } catch (_) {}
     }
   });
+
+  it('resolves names in strict order: group alias > global alias > full name > last name > first name', () => {
+    const scoreFile1 = stats.getScoresFilePath(group1Jid);
+    try { if (fs.existsSync(scoreFile1)) fs.unlinkSync(scoreFile1); } catch (_) {}
+
+    try {
+      groupsConfig.addGroup(group1Jid, { name: group1Name });
+
+      // Intentionally ordered from lowest priority to highest priority in store insertion order
+      namesStore.setName('first@lid', 'Alan', [], '14155557001@s.whatsapp.net', 'Alan Firstonly');
+      namesStore.setName('last@lid', 'Mike', [], '14155557002@s.whatsapp.net', 'Mike Alan');
+      namesStore.setName('full@lid', 'Alan', [], '14155557003@s.whatsapp.net', 'Alan');
+      namesStore.setName('global@lid', 'GPlayer', ['Alan'], '14155557004@s.whatsapp.net', 'GPlayer One');
+      namesStore.setName('group@lid', 'LPlayer', [], '14155557005@s.whatsapp.net', 'LPlayer One');
+      namesStore.setName('nick@lid', 'AlNick', [], '14155557006@s.whatsapp.net', 'Other Person');
+      namesStore.setName('opp@lid', 'Opp', [], '14155557007@s.whatsapp.net', 'Opp Player');
+
+      namesStore.setGroupMembers(group1Jid, [
+        { id: '14155557001@s.whatsapp.net', lid: 'first@lid', name: 'Alan' },
+        { id: '14155557002@s.whatsapp.net', lid: 'last@lid', name: 'Mike' },
+        { id: '14155557003@s.whatsapp.net', lid: 'full@lid', name: 'Alan' },
+        { id: '14155557004@s.whatsapp.net', lid: 'global@lid', name: 'GPlayer' },
+        { id: '14155557005@s.whatsapp.net', lid: 'group@lid', name: 'LPlayer' },
+        { id: '14155557006@s.whatsapp.net', lid: 'nick@lid', name: 'AlNick' },
+        { id: '14155557007@s.whatsapp.net', lid: 'opp@lid', name: 'Opp' }
+      ]);
+
+      // Add group alias "Alan" on group@lid
+      namesStore.addAlias('group@lid', 'Alan', group1Jid);
+
+      // 1. Group alias wins over global alias, full name, last name, and first name
+      assert.equal(namesStore.findIdByNameOrAlias('Alan', group1Jid)?.id, 'group@lid');
+      assert.deepEqual(namesStore.findAllIdsByNameOrAlias('Alan', group1Jid).map((m) => m.id), ['group@lid']);
+      assert.equal(knownPlayers(group1Jid).get('alan'), 'LPlayer');
+
+      // 2. Remove group alias -> global alias wins over full name, last name, and first name
+      namesStore.removeAlias('group@lid', 'Alan', group1Jid);
+      assert.equal(namesStore.findIdByNameOrAlias('Alan', group1Jid)?.id, 'global@lid');
+      assert.deepEqual(namesStore.findAllIdsByNameOrAlias('Alan', group1Jid).map((m) => m.id), ['global@lid']);
+      assert.equal(knownPlayers(group1Jid).get('alan'), 'GPlayer');
+
+      // 3. Remove global alias -> full name ("Alan") wins over last name and first name
+      namesStore.removeAlias('global@lid', 'Alan');
+      assert.equal(namesStore.findIdByNameOrAlias('Alan', group1Jid)?.id, 'full@lid');
+      assert.deepEqual(namesStore.findAllIdsByNameOrAlias('Alan', group1Jid).map((m) => m.id), ['full@lid']);
+      assert.equal(knownPlayers(group1Jid).get('alan'), 'Alan');
+
+      // 4. Remove full@lid -> last name ("Mike Alan") wins over first name ("Alan Firstonly", even though display name is "Alan")
+      namesStore.removeGroupMember(group1Jid, 'full@lid');
+      assert.equal(namesStore.findIdByNameOrAlias('Alan', group1Jid)?.id, 'last@lid');
+      assert.deepEqual(namesStore.findAllIdsByNameOrAlias('Alan', group1Jid).map((m) => m.id), ['last@lid']);
+      assert.equal(knownPlayers(group1Jid).get('alan'), 'Mike');
+      assert.equal(ratings.findPlayer('Alan', null, null, group1Jid), null);
+
+      // Reporting a score with "Alan" resolves to last@lid (Mike) instead of first@lid (Alan)
+      const freeformRes = handleFreeformScore(['Alan beat Opp 6-4'], group1Jid, 'Opp', new Map(), null, { senderJid: 'opp@lid' });
+      assert.match(freeformRes, /Recorded: Mike vs Opp \(6-4\)/);
+      const scoresAfterFreeform = stats.loadGroupScores(group1Jid);
+      assert.deepEqual(scoresAfterFreeform[0].winners, ['last@lid']);
+
+      // 5. Remove last@lid -> first name ("Alan Firstonly") matches
+      namesStore.removeGroupMember(group1Jid, 'last@lid');
+      assert.equal(namesStore.findIdByNameOrAlias('Alan', group1Jid)?.id, 'first@lid');
+      assert.equal(knownPlayers(group1Jid).get('alan'), 'Alan');
+
+      // 6. Distinct display name (pushName) still matches as fallback
+      assert.equal(namesStore.findIdByNameOrAlias('AlNick', group1Jid)?.id, 'nick@lid');
+
+      // 7. !score command resolves to higher-priority tier when re-added
+      namesStore.addGroupMember(group1Jid, { id: '14155557005@s.whatsapp.net', lid: 'group@lid', name: 'LPlayer' });
+      namesStore.addAlias('group@lid', 'Alan', group1Jid);
+      const cmdRes = handleScoreCommand('!score Alan vs Opp 6-3', group1Jid);
+      assert.match(cmdRes, /Recorded: LPlayer vs Opp \(6-3\)/);
+      const scoresAfterCmd = stats.loadGroupScores(group1Jid);
+      assert.deepEqual(scoresAfterCmd[1].winners, ['group@lid']);
+    } finally {
+      try { if (fs.existsSync(scoreFile1)) fs.unlinkSync(scoreFile1); } catch (_) {}
+    }
+  });
+
+  it('provides !resolvename / !checkname for admins and superadmin with --group support', async () => {
+    const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+    try {
+      groupsConfig.addGroup(group1Jid, { name: group1Name });
+      groupsConfig.addGroup(group2Jid, { name: group2Name });
+      groupsConfig.isSuperAdmin = (jid) => jid === '9000099@lid' || jid === '14155559999@s.whatsapp.net';
+
+      namesStore.setName('9000001@lid', 'Alan', [], '14155558001@s.whatsapp.net', 'Alan Smith');
+      namesStore.setName('9000002@lid', 'Mike', [], '14155558002@s.whatsapp.net', 'Mike Alan');
+      namesStore.setName('9000003@lid', 'AdminOne', [], '14155558003@s.whatsapp.net', 'Admin One');
+      namesStore.setName('9000004@lid', 'Alan', [], '14155558004@s.whatsapp.net', 'Alan GroupTwo');
+      namesStore.addAlias('9000002@lid', 'Al', group1Jid);
+      ratings.setRating('9000002@lid', 3.75, { jid: '9000002@lid', chatId: group1Jid });
+
+      namesStore.setGroupMembers(group1Jid, [
+        { id: '14155558001@s.whatsapp.net', lid: '9000001@lid', name: 'Alan' },
+        { id: '14155558002@s.whatsapp.net', lid: '9000002@lid', name: 'Mike' },
+        { id: '14155558003@s.whatsapp.net', lid: '9000003@lid', name: 'AdminOne' }
+      ]);
+      namesStore.setGroupMembers(group2Jid, [
+        { id: '14155558004@s.whatsapp.net', lid: '9000004@lid', name: 'Alan' }
+      ]);
+
+      const mockSock = {
+        groupFetchAllParticipating: async () => ({
+          [group1Jid]: {
+            id: group1Jid,
+            subject: group1Name,
+            participants: [
+              { id: '14155558003@s.whatsapp.net', lid: '9000003@lid', admin: 'admin' },
+              { id: '14155558001@s.whatsapp.net', lid: '9000001@lid', admin: null },
+              { id: '14155558002@s.whatsapp.net', lid: '9000002@lid', admin: null }
+            ]
+          },
+          [group2Jid]: {
+            id: group2Jid,
+            subject: group2Name,
+            participants: [
+              { id: '14155558004@s.whatsapp.net', lid: '9000004@lid', admin: null }
+            ]
+          }
+        }),
+        groupMetadata: async (jid) => {
+          if (jid === group1Jid) {
+            return {
+              id: group1Jid,
+              subject: group1Name,
+              participants: [
+                { id: '14155558003@s.whatsapp.net', lid: '9000003@lid', admin: 'admin' },
+                { id: '14155558001@s.whatsapp.net', lid: '9000001@lid', admin: null },
+                { id: '14155558002@s.whatsapp.net', lid: '9000002@lid', admin: null }
+              ]
+            };
+          }
+          if (jid === group2Jid) {
+            return {
+              id: group2Jid,
+              subject: group2Name,
+              participants: [
+                { id: '14155558004@s.whatsapp.net', lid: '9000004@lid', admin: null }
+              ]
+            };
+          }
+          return null;
+        }
+      };
+
+      // 1. Non-admin member in group is rejected
+      const nonAdminRes = await handlePlayerCommand(mockSock, '!resolvename Alan', group1Jid, 'Alan', '9000001@lid');
+      assert.match(nonAdminRes, /Only group admins or the bot superadmin/);
+
+      // 2. Non-admin in DM with --group is also rejected
+      const nonAdminDm = await handlePlayerCommand(mockSock, `!resolvename Alan --group="${group1Name}"`, '14155558001@s.whatsapp.net', 'Alan', '9000001@lid');
+      assert.match(nonAdminDm, /Only group admins or the bot superadmin/);
+
+      // 3. Admin inside Group 1 checks "Alan" -> shows Last Name match 9000002@lid + overridden First Name 9000001@lid
+      const adminG1Res = await handlePlayerCommand(mockSock, '!resolvename Alan', group1Jid, 'AdminOne', '9000003@lid');
+      assert.match(adminG1Res, /Name Resolution for "Alan".*Tennis Group One/);
+      assert.match(adminG1Res, /Resolves to:.*Mike.*Mike Alan/);
+      assert.match(adminG1Res, /9000002@lid/);
+      assert.match(adminG1Res, /Matched via: \*Last Name\*/);
+      assert.match(adminG1Res, /Lower-priority matches/);
+      assert.match(adminG1Res, /Alan.*Alan Smith.*9000001@lid.*First Name/);
+      assert.doesNotMatch(adminG1Res, /9000004@lid/);
+
+      // 4. Superadmin in DM uses --group for Group 2 via alias !checkname
+      const superG2Res = await handlePlayerCommand(mockSock, `!checkname Alan --group="${group2Name}"`, '14155559999@s.whatsapp.net', 'Super', '9000099@lid');
+      assert.match(superG2Res, /Tennis Group Two/);
+      assert.match(superG2Res, /9000004@lid/);
+      assert.match(superG2Res, /Matched via: \*First Name\*/);
+      assert.doesNotMatch(superG2Res, /9000002@lid/);
+
+      // 5. Superadmin in DM uses --group for Group 1 with group alias "Al"
+      const superG1Alias = await handlePlayerCommand(mockSock, `!resolvename Al --group="${group1Name}"`, '14155559999@s.whatsapp.net', 'Super', '9000099@lid');
+      assert.match(superG1Alias, /9000002@lid/);
+      assert.match(superG1Alias, /Matched via: \*Group Alias\*/);
+      assert.match(superG1Alias, /Rating: 3\.75/);
+
+      // 6. Superadmin in DM without --group checks globally across all groups
+      const superGlobal = await handlePlayerCommand(mockSock, '!resolvename Alan', '14155559999@s.whatsapp.net', 'Super', '9000099@lid');
+      assert.match(superGlobal, /All groups \(global\)/);
+      assert.match(superGlobal, /9000002@lid/);
+      assert.match(superGlobal, /9000001@lid/);
+      assert.match(superGlobal, /9000004@lid/);
+
+      // 7. Group admin in DM with --group works, and --group inside a group chat is rejected
+      const adminDmG1 = await handlePlayerCommand(mockSock, `!resolvename Alan Smith --group="${group1Name}"`, '14155558003@s.whatsapp.net', 'AdminOne', '9000003@lid');
+      assert.match(adminDmG1, /9000001@lid/);
+      assert.match(adminDmG1, /Matched via: \*Full Name\*/);
+
+      const inGroupFlagErr = await handlePlayerCommand(mockSock, `!resolvename Alan --group="${group2Name}"`, group1Jid, 'AdminOne', '9000003@lid');
+      assert.match(inGroupFlagErr, /--group option can only be used when sending commands in a direct message/);
+
+      // 8. Unregistered guest name reports clear message
+      const unknownRes = await handlePlayerCommand(mockSock, '!resolvename UnknownPerson', group1Jid, 'AdminOne', '9000003@lid');
+      assert.match(unknownRes, /No registered player matches "UnknownPerson"/);
+      assert.match(unknownRes, /unlinked guest name/);
+    } finally {
+      groupsConfig.isSuperAdmin = origIsSuperAdmin;
+    }
+  });
 });
