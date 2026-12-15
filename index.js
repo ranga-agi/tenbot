@@ -81,6 +81,7 @@ const {
 const recurringPollsModule = require('./lib/recurringPolls');
 const groupsConfig = require('./lib/groupsConfig');
 const courtsConfig = require('./lib/courtsConfig');
+const mobileApiServer = require('./lib/api/server');
 const playerActivity = require('./lib/playerActivity');
 const groupSync = require('./lib/groupSync');
 const anthropic = require('./lib/anthropic');
@@ -1994,6 +1995,10 @@ if (require.main === module) {
   setInterval(() => {
     // Keeps event loop actively referenced
   }, 30000);
+
+  // Read-only API for the Tenbot companion iOS app; independent of the Baileys
+  // connection lifecycle so it stays up across reconnects.
+  mobileApiServer.start({ getActivePolls: () => activePolls });
 
   launchBot();
 }
