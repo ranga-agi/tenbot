@@ -381,15 +381,19 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
         const senderMsg = { key: { remoteJid: CHAT_ID, participant: SENDER_JID } };
 
         await routeCommand(mockSock, '!matchups', CHAT_ID, 'Alice', senderMsg, ctx);
-        assert.equal(sent.length, 1);
+        const imgMsgs = sent.filter((s) => Buffer.isBuffer(s.content?.image));
+        const pinMsgs = sent.filter((s) => s.content?.pin && s.content?.type === 1);
+        assert.equal(imgMsgs.length, 1);
+        assert.equal(pinMsgs.length, 1);
         assert.ok(isValidPng(sent[0].content.image));
         assert.match(sent[0].content.caption, /Ball Duty:/);
 
         await routeCommand(mockSock, '!matchups --text', CHAT_ID, 'Alice', senderMsg, ctx);
-        assert.equal(sent.length, 2);
-        assert.equal(sent[1].content.image, undefined);
-        assert.match(sent[1].content.text, /Set 1:/);
-        assert.match(sent[1].content.text, /🎾 Ball Duty: /);
+        const txtMsgs = sent.filter((s) => typeof s.content?.text === 'string');
+        assert.equal(txtMsgs.length, 1);
+        assert.equal(sent.filter((s) => s.content?.pin && s.content?.type === 1).length, 1);
+        assert.match(txtMsgs[0].content.text, /Set 1:/);
+        assert.match(txtMsgs[0].content.text, /🎾 Ball Duty: /);
 
         // !ballduty shows the saved 30-day ledger & latest draw assignment
         const report = await routeCommand(mockSock, '!ballduty', CHAT_ID, 'Alice', senderMsg, ctx);

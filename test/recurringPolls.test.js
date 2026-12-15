@@ -1512,7 +1512,7 @@ describe('recurringPolls', () => {
       assert.equal(sched.autoMatchups, undefined);
       assert.equal(sched.noMatchups, undefined);
       const card = recurringPollsModule.formatRecurringScheduleCard(sched);
-      assert.ok(card.includes('• *Lineup Generation:* None (manual only)'));
+      assert.ok(card.includes('• *Lineup Generation:* None (disabled)'));
       assert.ok(!card.includes('• *Matchups:*'));
     });
 
@@ -1538,9 +1538,18 @@ describe('recurringPolls', () => {
       assert.equal(f4.flags.noMatchups, undefined);
 
       const f5 = recurringPollsModule.extractCommonFlags('7pm mon manual lineups');
-      assert.equal(f5.flags.lineupGeneration, 'none');
+      assert.equal(f5.flags.lineupGeneration, 'manual');
       assert.equal(f5.flags.autoMatchups, undefined);
       assert.equal(f5.flags.noMatchups, undefined);
+
+      const f6 = recurringPollsModule.extractCommonFlags('7pm mon --lineups=manual');
+      assert.equal(f6.flags.lineupGeneration, 'manual');
+
+      const f7 = recurringPollsModule.extractCommonFlags('7pm mon --manual-lineups');
+      assert.equal(f7.flags.lineupGeneration, 'manual');
+
+      const f8 = recurringPollsModule.extractCommonFlags('7pm mon manual matchups');
+      assert.equal(f8.flags.lineupGeneration, 'manual');
     });
 
     it('should create poll instance with lineupGeneration none when recurring schedule has lineupGeneration none', async () => {
@@ -1643,7 +1652,7 @@ describe('recurringPolls', () => {
         updates: { lineupGeneration: 'none' }
       });
 
-      assert.ok(modRes.includes('Lineup generation: *None (manual only)*'));
+      assert.ok(modRes.includes('Lineup generation: *None (disabled)*'));
       assert.equal(sched.lineupGeneration, 'none');
       assert.equal(sched.noMatchups, undefined);
       assert.equal(sched.autoMatchups, undefined);
@@ -1652,6 +1661,50 @@ describe('recurringPolls', () => {
       assert.equal(pollState.lineupGeneration, 'none');
       assert.equal(pollState.noMatchups, undefined);
       assert.equal(pollState.autoMatchups, undefined);
+    });
+
+    it('should support scheduling and modifying recurring poll with lineupGeneration manual', async () => {
+      const recurringPolls = new Map();
+      const activePolls = new Map();
+      await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: '120363402559062529@g.us',
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        params: {
+          size: 4,
+          matchTime: '7pm',
+          days: 'mon-thu',
+          lineupGeneration: 'filled',
+          lineupLeadTime: 45
+        }
+      });
+      const sched = [...recurringPolls.values()][0];
+      const pollState = {
+        remoteJid: '120363402559062529@g.us',
+        name: '🎾 Today 7pm (4 slots / 4)',
+        scheduleId: sched.id,
+        status: 'active',
+        lineupGeneration: 'filled',
+        lineupLeadTime: 45
+      };
+      activePolls.set('poll_rec_manual_sync', pollState);
+
+      const modRes = await recurringPollsModule.modifyRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        activePolls,
+        sender: 'Alice',
+        scheduleId: sched.id,
+        updates: { lineupGeneration: 'manual' }
+      });
+
+      assert.ok(modRes.includes('Lineup generation: *Manual (post infographic 45 mins before)*'));
+      assert.equal(sched.lineupGeneration, 'manual');
+      assert.equal(pollState.lineupGeneration, 'manual');
+      const card = recurringPollsModule.formatRecurringScheduleCard(sched);
+      assert.ok(card.includes('• *Lineup Generation:* Manual (post infographic 45 mins before)'));
     });
   });
 

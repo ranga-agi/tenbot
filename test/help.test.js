@@ -35,7 +35,7 @@ describe('help', () => {
     assert.equal(text.includes('`--no-matchups`'), false);
     assert.match(text, /`--single-vote` \/ `--multi-vote`/);
     assert.match(text, /`--single-session` \/ `--independent-sessions`/);
-    assert.match(text, /`--lineups=filled\|fallback\|none` — Lineup generation mode/);
+    assert.match(text, /`--lineups=filled\|fallback\|manual\|none` — Lineup generation mode/);
     assert.match(text, /`--lineup-lead-time=<duration>` — Lead time before play time/);
     assert.match(text, /`--slot-check` \/ `--no-slot-check` — Enable or disable slot conflict checking/);
     assert.match(text, /`--pre-allocate-slots` — Include pre-allocated court slots/);
@@ -130,7 +130,7 @@ describe('help', () => {
     assert.match(text, /`<scheduleId\/pollId>` — Target poll ID/);
     assert.match(text, /`--single-vote` \/ `--multi-vote`/);
     assert.match(text, /`--single-session` \/ `--independent-sessions`/);
-    assert.match(text, /`--lineups=filled\|fallback\|none`/);
+    assert.match(text, /`--lineups=filled\|fallback\|manual\|none`/);
     assert.match(text, /`--booking-court-preference="<order>"` \(or `--court-preference="<order>"`\)/);
     assert.match(text, /`--pre-allocate-slots` — Include pre-allocated court slots/);
   });

@@ -707,6 +707,127 @@ describe('Multi-Time Poll Feature', () => {
       assert.equal(pollState.timeSlots[0].status, 'resolved');
       assert.ok(sentTexts.some((t) => t.includes('8 AM') && /Matchups|Set 1/i.test(t)));
     });
+
+    it('posts manual lineup infographic at slot lead time for manual/fallback modes (even with reminders=false) and skips none mode', async () => {
+      const sentPayloads = [];
+      let msgSeq = 0;
+      const mockSock = {
+        user: { id: 'bot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => {
+          msgSeq += 1;
+          sentPayloads.push({ jid, content });
+          return { key: { remoteJid: jid, id: `mt_manual_${msgSeq}`, fromMe: true }, message: {} };
+        }
+      };
+
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        messageStore: new Map(),
+        latestPollIdByChat: new Map(),
+        persistPolls: () => {}
+      };
+
+      const parsed = parsePollCreationText('!poll Saturday 8am, 9:30am');
+      await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsed.size, parsed.when, parsed.dayWord, parsed.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsed.timeSlots, lineupGeneration: 'manual', lineupLeadTime: 30 }
+      );
+      const manualPollId = [...activePolls.keys()][0];
+      const manualPoll = activePolls.get(manualPollId);
+      assert.equal(manualPoll.reminders, false);
+      manualPoll.timeSlots[0].status = 'resolved';
+      manualPoll.timeSlots[0].manualLineupPosted = true;
+      manualPoll.timeSlots[0].lastSchedule = {
+        type: 'doubles',
+        players: ['Alice', 'Bob', 'Charlie', 'Dave'],
+        sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+      };
+
+      // Fallback mode with manual lineup posted on slot 0
+      await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsed.size, parsed.when, parsed.dayWord, parsed.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsed.timeSlots, lineupGeneration: 'fallback', lineupLeadTime: 30 }
+      );
+      const fallbackPollId = [...activePolls.keys()][1];
+      const fallbackPoll = activePolls.get(fallbackPollId);
+      fallbackPoll.timeSlots[0].status = 'resolved';
+      fallbackPoll.timeSlots[0].manualLineupPosted = true;
+      fallbackPoll.timeSlots[0].lastSchedule = {
+        type: 'doubles',
+        players: ['Eve', 'Frank', 'Grace', 'Henry'],
+        sets: [{ set: 1, courts: [{ court: 1, teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Henry'] }] }]
+      };
+
+      // None mode with filled/manual data should never post or generate at lead time
+      await createMatchPoll(
+        mockSock, '120363403838804497@g.us', parsed.size, parsed.when, parsed.dayWord, parsed.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsed.timeSlots, lineupGeneration: 'none', lineupLeadTime: 30 }
+      );
+      const nonePollId = [...activePolls.keys()][2];
+      const nonePoll = activePolls.get(nonePollId);
+      nonePoll.timeSlots[0].status = 'filled';
+      nonePoll.timeSlots[0].manualLineupPosted = true;
+      nonePoll.timeSlots[0].lastSchedule = {
+        type: 'singles',
+        players: ['Alice', 'Bob'],
+        sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice'], teamB: ['Bob'] }] }]
+      };
+
+      // Filled mode on limited slot already posted when filled — should NOT post anything extra at lead time
+      await createMatchPoll(
+        mockSock, '120363403838804497@g.us', 4, parsed.when, parsed.dayWord, parsed.timeWord,
+        'Pramod', '11111@s.whatsapp.net', false, null, false, true, false, false, false, false,
+        null, null, null, null, null, null, null, context,
+        { timeSlots: parsed.timeSlots.map((s) => ({ ...s, size: 4 })), lineupGeneration: 'filled', lineupLeadTime: 30 }
+      );
+      const filledPollId = [...activePolls.keys()][3];
+      const filledPoll = activePolls.get(filledPollId);
+      assert.equal(filledPoll.reminders, false);
+      filledPoll.timeSlots[0].status = 'resolved';
+      filledPoll.timeSlots[0].lastSchedule = {
+        type: 'doubles',
+        players: ['Ivy', 'Jack', 'Kate', 'Leo'],
+        sets: [{ set: 1, courts: [{ court: 1, teamA: ['Ivy', 'Jack'], teamB: ['Kate', 'Leo'] }] }]
+      };
+
+      sentPayloads.length = 0;
+      const slot0PlayAtMs = new Date(manualPoll.timeSlots[0].playAt).getTime();
+      const sweepIds = await checkPendingLineupGenerations(mockSock, context, slot0PlayAtMs - 15 * 60 * 1000);
+
+      assert.ok(sweepIds.includes(manualPollId));
+      assert.ok(sweepIds.includes(fallbackPollId));
+      assert.equal(sweepIds.includes(filledPollId), false);
+      assert.equal(sweepIds.includes(nonePollId), false);
+      const imgPayloads = sentPayloads.filter((s) => Buffer.isBuffer(s.content?.image));
+      const pinPayloads = sentPayloads.filter((s) => s.content?.pin && s.content?.type === 1);
+      assert.equal(imgPayloads.length, 2);
+      assert.equal(pinPayloads.length, 2);
+      for (const item of imgPayloads) {
+        assert.ok(Buffer.isBuffer(item.content.image), 'Multi-time manual/fallback infographic should be PNG');
+        assert.match(item.content.caption, /Match Reminder!/i);
+        assert.match(item.content.caption, /Ball Duty/i);
+      }
+      assert.equal(manualPoll.timeSlots[0].lineupReminderSent, true);
+      assert.equal(fallbackPoll.timeSlots[0].lineupReminderSent, true);
+      assert.equal(filledPoll.timeSlots[0].lineupReminderSent, false);
+      assert.equal(nonePoll.timeSlots[0].lineupReminderSent, false);
+
+      // Clean up pair-history / player-activity test file if written
+      const fs = require('fs');
+      const path = require('path');
+      const { DATA_DIR } = require('../lib/paths');
+      for (const sub of ['pair-history', 'player-activity']) {
+        const fp = path.join(DATA_DIR, sub, '120363403838804497@g.us.json');
+        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+      }
+    });
   });
 
   describe('Recurring Multi-Time Polls', () => {
@@ -786,6 +907,11 @@ describe('Multi-Time Poll Feature', () => {
     });
 
     it('formats relative today/tomorrow multi-day recurring slots using actual weekday names (e.g. Wed, Thu / Sat, Sun)', async () => {
+      const origCheckAvail = scvcc.checkCourtAvailability;
+      const origGetBookings = scvcc.getCourtBookings;
+      scvcc.checkCourtAvailability = async () => null;
+      scvcc.getCourtBookings = async () => ({ bookings: [] });
+      try {
       const parsed = parseRecurringPollText(
         '!recurringpoll today 4pm 4:30pm 7pm+ tomorrow 6:30am 8:30am+ every day at 10am --pin --no-reminders'
       );
@@ -840,6 +966,10 @@ describe('Multi-Time Poll Feature', () => {
         'Sun 8:30 AM+',
         "No / Can't play"
       ]);
+      } finally {
+        scvcc.checkCourtAvailability = origCheckAvail;
+        scvcc.getCourtBookings = origGetBookings;
+      }
     });
 
     it('aborts without saving phantom sim_multi_ poll if live sock.sendMessage throws', async () => {

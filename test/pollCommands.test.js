@@ -9,6 +9,7 @@ namesStore.setName('278081952608440@lid', 'Vijay Parthasarathy', ['VJ']);
 namesStore.setName('vik@lid', 'Vik', ['Vik']);
 namesStore.setName('deepak@lid', 'DD', ['Deepak']);
 namesStore.setName('165777365799110@lid', 'Conrad', [], '14085559110@s.whatsapp.net', 'Conrad Rodricks');
+namesStore.setName('90611059302558@lid', 'PI', [], '16028031085@s.whatsapp.net', 'Pramod Immaneni');
 const {
   isValidPlayerCount,
   getNextValidPlayerCount,
@@ -4951,7 +4952,7 @@ describe('pollCommands', () => {
       assert.equal(stored.lineupLeadTime, 90);
     });
 
-    it("should correctly evaluate shouldAutoGenerateLineupOnFill across the three modes", () => {
+    it("should correctly evaluate shouldAutoGenerateLineupOnFill across the four modes", () => {
       const playAt = new Date("2026-10-28T19:00:00Z");
       const basePoll = {
         playAt: playAt.toISOString(),
@@ -4963,6 +4964,10 @@ describe('pollCommands', () => {
 
       // 2. none always returns false
       assert.equal(shouldAutoGenerateLineupOnFill({ ...basePoll, lineupGeneration: "none" }), false);
+
+      // 2b. manual always returns false (even within lead time and without manual lineup)
+      assert.equal(shouldAutoGenerateLineupOnFill({ ...basePoll, lineupGeneration: "manual" }), false);
+      assert.equal(shouldAutoGenerateLineupOnFill({ ...basePoll, lineupGeneration: "manual", lineupLeadTime: 30 }, new Date(playAt.getTime() - 10 * 60000).getTime()), false);
 
       // 3. fallback with 30 mins lead time
       const bptPoll = { ...basePoll, lineupGeneration: "fallback", lineupLeadTime: 30 };
@@ -4981,10 +4986,10 @@ describe('pollCommands', () => {
 
     it("checkPendingLineupGenerations should trigger matchups when deadline reached and no manual lineup posted", async () => {
       const playAt = new Date(Date.now() + 15 * 60 * 1000); // 15 mins from now
-      let messageSent = null;
+      const messagesSent = [];
       const mockSock = {
         sendMessage: async (jid, content) => {
-          messageSent = { jid, content };
+          messagesSent.push({ jid, content });
           return { key: { id: "lineup_msg" } };
         }
       };
@@ -5016,13 +5021,15 @@ describe('pollCommands', () => {
       await checkPendingLineupGenerations(mockSock, context, Date.now());
 
       assert.equal(pollState.status, "resolved");
+      const messageSent = messagesSent.find((m) => Buffer.isBuffer(m.content?.image));
       assert.ok(messageSent, "Matchups message should be sent to WhatsApp group");
       assert.ok(Buffer.isBuffer(messageSent.content.image), "Matchups infographic image should be sent");
       assert.match(messageSent.content.caption, /Matchups|Ball Duty/i);
+      assert.ok(messagesSent.some((m) => m.content?.pin?.id === "lineup_msg" && m.content?.type === 1));
     });
 
     describe("lineup reminders at lead time", () => {
-      it("should send a lineup reminder at lead time if mode is filled and lineup is available", async () => {
+      it("should NOT post anything at lead time in filled mode (regardless of reminders setting)", async () => {
         const playAt = new Date(Date.now() + 20 * 60 * 1000); // 20 mins from now
         let messageSent = null;
         const mockSock = {
@@ -5038,6 +5045,7 @@ describe('pollCommands', () => {
           when: "Today 6pm",
           playAt: playAt.toISOString(),
           lineupGeneration: "filled",
+          reminders: true,
           lineupLeadTime: 30, // 30 mins lead time
           lineupReminderSent: false,
           lastSchedule: {
@@ -5058,37 +5066,29 @@ describe('pollCommands', () => {
           persistPolls: () => {}
         };
 
-        // 1. If now is 40 mins before play time (before deadline of 30 mins): should NOT send reminder
-        const fortyMinsBefore = new Date(playAt.getTime() - 40 * 60 * 1000).getTime();
-        await checkPendingLineupGenerations(mockSock, context, fortyMinsBefore);
-        assert.equal(messageSent, null, "Should not send reminder before lead time");
-        assert.equal(pollState.lineupReminderSent, false);
-
-        // 2. If now is 20 mins before play time (within lead time): SHOULD send reminder
+        // 1. Within lead time with reminders=true: should NOT post anything in filled mode
         const twentyMinsBefore = new Date(playAt.getTime() - 20 * 60 * 1000).getTime();
         await checkPendingLineupGenerations(mockSock, context, twentyMinsBefore);
-        assert.ok(messageSent, "Should send lineup reminder at lead time");
-        assert.match(messageSent.content.text, /Match Reminder/i);
-        assert.match(messageSent.content.text, /Alice & Bob vs Charlie & David/i);
-        assert.equal(pollState.lineupReminderSent, true);
+        assert.equal(messageSent, null, "Should not post anything at lead time in filled mode (reminders=true)");
+        assert.equal(pollState.lineupReminderSent, false);
 
-        // 3. Subsequent sweep should not send duplicate
-        messageSent = null;
+        // 2. Within lead time with reminders=false: should NOT post anything in filled mode
+        pollState.reminders = false;
         await checkPendingLineupGenerations(mockSock, context, twentyMinsBefore + 5000);
-        assert.equal(messageSent, null, "Should not send duplicate reminder");
+        assert.equal(messageSent, null, "Should not post anything at lead time in filled mode (reminders=false)");
+        assert.equal(pollState.lineupReminderSent, false);
       });
 
-      it("should send a lineup reminder for mode none if a manual lineup was published", async () => {
+      it("should NOT send any lead-time reminder or infographic for mode none even if manual lineup was published", async () => {
         const playAt = new Date(Date.now() + 15 * 60 * 1000); // 15 mins from now
-        let messageSent = null;
+        const sent = [];
         const mockSock = {
           sendMessage: async (jid, content) => {
-            messageSent = { jid, content };
+            sent.push({ jid, content });
             return { key: { id: "rem_manual_lineup" } };
           }
         };
 
-        // Poll without manual lineup: should NOT send reminder
         const pollNoManual = {
           status: "filled",
           remoteJid: "group1@g.us",
@@ -5099,7 +5099,6 @@ describe('pollCommands', () => {
           manualLineupPosted: false
         };
 
-        // Poll with manual lineup: SHOULD send reminder
         const pollWithManual = {
           status: "resolved",
           remoteJid: "group1@g.us",
@@ -5128,18 +5127,111 @@ describe('pollCommands', () => {
         };
 
         await checkPendingLineupGenerations(mockSock, context, Date.now());
-        assert.ok(messageSent, "Should send reminder for poll with manual lineup");
-        assert.match(messageSent.content.text, /Alice vs Bob/i);
-        assert.equal(pollWithManual.lineupReminderSent, true);
+        assert.equal(sent.length, 0, "Mode none should never post lead-time reminders or infographics");
+        assert.equal(pollWithManual.lineupReminderSent, false);
         assert.equal(pollNoManual.lineupReminderSent, undefined);
       });
 
-      it("should NOT send lineup reminder if mode is fallback", async () => {
+      it("should post manual lineup infographic at lead time for mode manual (ignoring reminders=false and syncing !ballduty swap)", async () => {
+        const fs = require("fs");
+        const path = require("path");
+        const pairHistory = require("../lib/pairHistory");
+        const { DATA_DIR } = require("../lib/paths");
+        const testChatId = "group_manual_lead_test@g.us";
+        const playAt = new Date(Date.now() + 20 * 60 * 1000);
+        const now = playAt.getTime() - 20 * 60 * 1000;
+        const sent = [];
+        const mockSock = {
+          sendMessage: async (jid, content, opts) => {
+            sent.push({ jid, content, opts });
+            return { key: { id: `msg_${sent.length}` } };
+          }
+        };
+
+        const schedule = {
+          type: "doubles",
+          players: ["Alice", "Bob", "Charlie", "Dave"],
+          sets: [{
+            set: 1,
+            courts: [{
+              court: 1,
+              teamA: ["Alice", "Bob"],
+              teamB: ["Charlie", "Dave"],
+              ballDuty: { court: "Court 1", playerId: "Alice", playerName: "Alice", monthlyCountBefore: 0, monthlyCountAfter: 1, sessionsPlayed: 1 }
+            }]
+          }],
+          ballDuty: [{ court: "Court 1", playerId: "Alice", playerName: "Alice" }]
+        };
+
+        try {
+          pairHistory.reset(testChatId);
+          pairHistory.recordDraw("p_manual_infographic", schedule, now - 60000, testChatId);
+          const swapRes = pairHistory.reassignBallDuty({ chatId: testChatId, pollId: "p_manual_infographic", playerQuery: "Bob", now });
+          assert.equal(swapRes.ok, true);
+
+          const pollManualNoLineup = {
+            status: "filled",
+            remoteJid: testChatId,
+            when: "Today 7pm",
+            playAt: playAt.toISOString(),
+            lineupGeneration: "manual",
+            lineupLeadTime: 30,
+            reminders: false,
+            manualLineupPosted: false
+          };
+          const pollManualPosted = {
+            status: "resolved",
+            remoteJid: testChatId,
+            when: "Today 7pm",
+            playAt: playAt.toISOString(),
+            lineupGeneration: "manual",
+            lineupLeadTime: 30,
+            reminders: false, // Ignored for manual infographic lead-time posting
+            manualLineupPosted: true,
+            lineupReminderSent: false,
+            lastSchedule: schedule
+          };
+
+          const activePolls = new Map([
+            ["p_manual_empty", pollManualNoLineup],
+            ["p_manual_infographic", pollManualPosted]
+          ]);
+          const context = { activePolls, persistPolls: () => {} };
+
+          // Before lead time (40 mins before): nothing sent
+          await checkPendingLineupGenerations(mockSock, context, playAt.getTime() - 40 * 60 * 1000);
+          assert.equal(sent.length, 0);
+
+          // Within lead time (20 mins before): infographic sent for posted manual lineup
+          await checkPendingLineupGenerations(mockSock, context, now);
+          const imgSent = sent.filter((m) => Buffer.isBuffer(m.content?.image));
+          assert.equal(imgSent.length, 1);
+          assert.equal(sent.filter((m) => m.content?.pin && m.content?.type === 1).length, 1);
+          assert.ok(Buffer.isBuffer(sent[0].content.image), "Should send manual lineup as infographic PNG");
+          assert.match(sent[0].content.caption, /Match Reminder!/i);
+          assert.match(sent[0].content.caption, /30 mins to go/i);
+          assert.match(sent[0].content.caption, /Ball Duty:.*Bob/i);
+          assert.equal(pollManualPosted.lineupReminderSent, true);
+          assert.equal(pollManualNoLineup.lineupReminderSent, undefined);
+
+          // Subsequent sweep does not duplicate
+          await checkPendingLineupGenerations(mockSock, context, now + 5000);
+          assert.equal(sent.filter((m) => Buffer.isBuffer(m.content?.image)).length, 1);
+        } finally {
+          pairHistory.reset(testChatId);
+          for (const sub of ["pair-history", "player-activity"]) {
+            const fp = path.join(DATA_DIR, sub, `${testChatId}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+
+      it("should post manual lineup infographic at lead time for mode fallback when manual lineup was posted (even with reminders=false)", async () => {
         const playAt = new Date(Date.now() + 15 * 60 * 1000);
-        let messageSent = null;
+        const sentMessages = [];
         const mockSock = {
           sendMessage: async (jid, content) => {
-            messageSent = { jid, content };
+            sentMessages.push({ jid, content });
             return { key: { id: "msg" } };
           }
         };
@@ -5151,7 +5243,9 @@ describe('pollCommands', () => {
           playAt: playAt.toISOString(),
           lineupGeneration: "fallback",
           lineupLeadTime: 30,
+          reminders: false,
           manualLineupPosted: true,
+          lineupReminderSent: false,
           lastSchedule: {
             type: "singles",
             sets: [{
@@ -5165,7 +5259,60 @@ describe('pollCommands', () => {
         const context = { activePolls, persistPolls: () => {} };
 
         await checkPendingLineupGenerations(mockSock, context, Date.now());
-        assert.equal(messageSent, null, "Fallback mode should not send lineup reminder via checkPendingLineupGenerations");
+        const messageSent = sentMessages.find((m) => Buffer.isBuffer(m.content?.image));
+        assert.ok(messageSent, "Fallback mode with manual lineup should post infographic at lead time");
+        assert.ok(Buffer.isBuffer(messageSent.content.image), "Should send infographic image");
+        assert.match(messageSent.content.caption, /Match Reminder!/i);
+        assert.match(messageSent.content.caption, /Ball Duty/i);
+        assert.ok(sentMessages.some((m) => m.content?.pin?.id === "msg" && m.content?.type === 1));
+        assert.equal(pollFallback.lineupReminderSent, true);
+      });
+
+      it("should still allow explicit !matchups command on a poll with lineupGeneration=none", async () => {
+        const fs = require("fs");
+        const path = require("path");
+        const pairHistory = require("../lib/pairHistory");
+        const { DATA_DIR } = require("../lib/paths");
+        const testChatId = "group_none_explicit_matchups@g.us";
+        const sent = [];
+        const mockSock = {
+          sendMessage: async (jid, content) => {
+            sent.push({ jid, content });
+            return { key: { id: `m_${sent.length}` } };
+          }
+        };
+        const pollNone = {
+          status: "filled",
+          remoteJid: testChatId,
+          when: "Today 8pm",
+          playAt: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+          lineupGeneration: "none",
+          type: "fixed",
+          size: 4,
+          lastPlayers: ["Alice", "Bob", "Charlie", "Dave"],
+          voteBuffer: new Map()
+        };
+        const context = {
+          activePolls: new Map([["p_none_matchups", pollNone]]),
+          recurringPolls: new Map(),
+          messageStore: new Map(),
+          latestPollIdByChat: new Map([[testChatId, "p_none_matchups"]]),
+          persistPolls: () => {}
+        };
+        try {
+          pairHistory.reset(testChatId);
+          await handlePollCommand(mockSock, "!matchups --text", testChatId, "Alice", "alice@s.whatsapp.net", null, context);
+          const sentText = sent.map((m) => m.content?.text || "").join("\n");
+          assert.match(sentText, /vs/i);
+          assert.ok(pollNone.lastSchedule);
+          assert.equal(pollNone.status, "resolved");
+        } finally {
+          pairHistory.reset(testChatId);
+          for (const sub of ["pair-history", "player-activity"]) {
+            const fp = path.join(DATA_DIR, sub, `${testChatId}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
       });
     });
 
@@ -5237,7 +5384,15 @@ describe('pollCommands', () => {
 
       const res2 = await handleModifyPollInstance(null, "group1@g.us", "Bob", "bob@s.whatsapp.net", cmd2.targetId, cmd2.updates, context);
       assert.match(res2, /Lineup generation:.*None/i);
+      assert.match(res2, /None \(disabled\)/i);
       assert.equal(pollState.lineupGeneration, "none");
+
+      // Change to manual
+      const cmd3 = parseModifyInstanceCommand("!modifyinstance p_mod_lineup --lineups=manual");
+      assert.equal(cmd3.updates.lineupGeneration, "manual");
+      const res3 = await handleModifyPollInstance(null, "group1@g.us", "Bob", "bob@s.whatsapp.net", cmd3.targetId, cmd3.updates, context);
+      assert.match(res3, /Lineup generation:.*Manual \(post infographic/i);
+      assert.equal(pollState.lineupGeneration, "manual");
     });
 
     it("should update lineup generation in-place for manual tracked polls without creating a new poll", async () => {
@@ -5301,6 +5456,13 @@ describe('pollCommands', () => {
       assert.match(res3, /Lineup generation:.*None/i);
       assert.equal(manualPollState.lineupGeneration, "none");
       assert.equal(createPollCalled, false);
+
+      // 4. Update lineup generation to manual
+      const cmd4 = parseModifyInstanceCommand('!modifypoll manual_poll_1 lineupGeneration=manual');
+      assert.equal(cmd4.updates.lineupGeneration, "manual");
+      const res4 = await handleModifyPollInstance(mockSock, "group1@g.us", "Alice", "alice@s.whatsapp.net", cmd4.targetId, cmd4.updates, context);
+      assert.match(res4, /Lineup generation:.*Manual \(post infographic/i);
+      assert.equal(manualPollState.lineupGeneration, "manual");
     });
 
     it("should display lineup generation status in pollStatusText", () => {
@@ -5328,7 +5490,11 @@ describe('pollCommands', () => {
 
       pollState.lineupGeneration = "none";
       const status3 = pollStatusText("group1@g.us", { targetId: "p_status_lineup" }, { activePolls, recurringPolls: new Map(), messageStore: new Map() });
-      assert.match(status3, /Lineup Generation: None/i);
+      assert.match(status3, /Lineup Generation: None \(disabled\)/i);
+
+      pollState.lineupGeneration = "manual";
+      const status4 = pollStatusText("group1@g.us", { targetId: "p_status_lineup" }, { activePolls, recurringPolls: new Map(), messageStore: new Map() });
+      assert.match(status4, /Lineup Generation: Manual \(post infographic 30 mins before play time\)/i);
     });
 
     it("should include generated lineup or manual lineup in pollStatusText output", () => {
@@ -5409,6 +5575,12 @@ describe('pollCommands', () => {
 
       const flags3 = extractCommonFlags("7pm everyday --lineups-filled");
       assert.equal(flags3.flags.lineupGeneration, "filled");
+
+      const flags4 = extractCommonFlags("7pm everyday --lineups=manual");
+      assert.equal(flags4.flags.lineupGeneration, "manual");
+
+      const flags5 = extractCommonFlags("7pm everyday --manual-lineups");
+      assert.equal(flags5.flags.lineupGeneration, "manual");
     });
 
     describe("startup migration of older matchup flags", () => {
@@ -5423,6 +5595,17 @@ describe('pollCommands', () => {
           when: "Tomorrow 8pm",
           autoMatchups: true,
           noMatchups: false
+        };
+        const legacyManualActivePoll = {
+          id: "p_legacy_manual",
+          when: "Tomorrow 8:30pm",
+          isManual: true,
+          noMatchups: true
+        };
+        const legacyManualActiveNoFlag = {
+          id: "p_legacy_manual_noflag",
+          when: "Tomorrow 8:45pm",
+          isManual: true
         };
         const modernActivePoll = {
           id: "p_modern",
@@ -5454,6 +5637,8 @@ describe('pollCommands', () => {
         const activePolls = new Map([
           ["p_legacy_nomatch", legacyActivePoll1],
           ["p_legacy_automatch", legacyActivePoll2],
+          ["p_legacy_manual", legacyManualActivePoll],
+          ["p_legacy_manual_noflag", legacyManualActiveNoFlag],
           ["p_modern", modernActivePoll]
         ]);
         const recurringPolls = new Map([
@@ -5463,7 +5648,7 @@ describe('pollCommands', () => {
         ]);
 
         const count1 = migratePollMatchupOptions({ activePolls, recurringPolls });
-        assert.equal(count1, 4, "Should migrate 2 active polls and 2 recurring schedules");
+        assert.equal(count1, 6, "Should migrate 4 active polls and 2 recurring schedules");
 
         // Verify legacyActivePoll1
         assert.equal(legacyActivePoll1.lineupGeneration, "none");
@@ -5480,6 +5665,10 @@ describe('pollCommands', () => {
         assert.equal(legacyActivePoll2.manualLineupPosted, false);
         assert.equal(legacyActivePoll2.noMatchups, undefined);
         assert.equal(legacyActivePoll2.autoMatchups, undefined);
+
+        // Verify manual poll migrations: noMatchups=true stays 'none', no flag on isManual migrates to 'manual'
+        assert.equal(legacyManualActivePoll.lineupGeneration, "none");
+        assert.equal(legacyManualActiveNoFlag.lineupGeneration, "manual");
 
         // Verify legacySched1
         assert.equal(legacySched1.lineupGeneration, "none");
@@ -8748,7 +8937,7 @@ describe('pollCommands', () => {
       assert.equal(part2State.reminders, true);
     });
 
-    it("checkPendingLineupGenerations sends a single lead-time lineup reminder for a resolved split poll", async () => {
+    it("checkPendingLineupGenerations does NOT post at lead time for a resolved split poll in filled mode", async () => {
       const messagesSent = [];
       const mockSock = {
         user: { id: "tenbot@s.whatsapp.net" },
@@ -8770,6 +8959,7 @@ describe('pollCommands', () => {
         status: "resolved",
         lineupGeneration: "filled",
         lineupLeadTime: 30,
+        reminders: true,
         lineupReminderSent: false,
         lastSchedule: sampleSchedule,
         parentPollId,
@@ -8790,8 +8980,61 @@ describe('pollCommands', () => {
       const context = { activePolls, messageStore: new Map(), persistPolls: () => {} };
 
       const res = await checkPendingLineupGenerations(mockSock, context, now);
-      assert.equal(messagesSent.length, 1, "Should send only 1 lead-time lineup reminder across split poll parts");
+      assert.equal(messagesSent.length, 0, "Filled mode should not post anything at lead time for a resolved split poll");
+      assert.equal(res.remindedPollIds.length, 0);
+      assert.equal(part1State.lineupReminderSent, false);
+      assert.equal(part2State.lineupReminderSent, false);
+    });
+
+    it("checkPendingLineupGenerations posts a single lead-time lineup infographic for a resolved split poll in manual mode even with reminders=false", async () => {
+      const messagesSent = [];
+      const mockSock = {
+        user: { id: "tenbot@s.whatsapp.net" },
+        sendMessage: async (jid, content, opts) => {
+          messagesSent.push({ jid, content, opts });
+          return { key: { id: `lineup_rem_${messagesSent.length}`, remoteJid: jid } };
+        }
+      };
+
+      const now = Date.now();
+      const playAt = new Date(now + 15 * 60 * 1000).toISOString(); // inside default 30m lead time
+      const sampleSchedule = { sets: [{ set: 1, courts: [{ court: "Court 1", teamA: ["A", "B"], teamB: ["C", "D"] }] }] };
+      const parentPollId = "session_lineup_split_manual";
+      const part1State = {
+        remoteJid: "group1@g.us",
+        name: "🎾 today 7pm (Part 1/2: Spots 1–12)",
+        when: "today 7pm",
+        playAt,
+        status: "resolved",
+        lineupGeneration: "manual",
+        lineupLeadTime: 30,
+        reminders: false,
+        lineupReminderSent: false,
+        lastSchedule: sampleSchedule,
+        parentPollId,
+        partNumber: 1,
+        totalParts: 2,
+        voteBuffer: new Map()
+      };
+      const part2State = {
+        ...part1State,
+        name: "🎾 today 7pm (Part 2/2: Spots 13–16)",
+        partNumber: 2
+      };
+
+      const activePolls = new Map([
+        ["poll_lu_m1", part1State],
+        ["poll_lu_m2", part2State]
+      ]);
+      const context = { activePolls, messageStore: new Map(), persistPolls: () => {} };
+
+      const res = await checkPendingLineupGenerations(mockSock, context, now);
+      const imageMsgs = messagesSent.filter((m) => Buffer.isBuffer(m.content?.image));
+      assert.equal(imageMsgs.length, 1, "Should send only 1 lead-time lineup reminder across split poll parts");
+      assert.equal(messagesSent.filter((m) => m.content?.pin && m.content?.type === 1).length, 1);
       assert.equal(res.remindedPollIds.length, 1);
+      assert.ok(Buffer.isBuffer(messagesSent[0].content.image), "Split poll lead-time reminder should be an infographic PNG");
+      assert.match(messagesSent[0].content.caption, /Match Reminder!/i);
       assert.equal(part1State.lineupReminderSent, true);
       assert.equal(part2State.lineupReminderSent, true);
     });
@@ -8937,7 +9180,9 @@ describe('pollCommands', () => {
       const context = { activePolls, messageStore: new Map(), persistPolls: () => {} };
 
       const res = await checkPendingLineupGenerations(mockSock, context, now);
-      assert.equal(messagesSent.length, 1, "Fallback mode should generate and send 1 combined matchup schedule");
+      const fbImgs = messagesSent.filter((m) => Buffer.isBuffer(m.content?.image));
+      assert.equal(fbImgs.length, 1, "Fallback mode should generate and send 1 combined matchup schedule");
+      assert.equal(messagesSent.filter((m) => m.content?.pin && m.content?.type === 1).length, 1);
       assert.equal(res.generatedPollIds.length, 1);
       assert.equal(part1State.status, "resolved");
       assert.equal(part2State.status, "resolved");

@@ -712,7 +712,7 @@ async function handleGroupLineup(sock, text, chatId, sender, msg, context) {
   if (!hasLineupHint) return null;
 
   const hasActivePollForLineup = context.activePolls && [...context.activePolls.values()].some(
-    (p) => p.remoteJid === chatId && (p.status === 'active' || p.status === 'filled' || p.status === 'stopped' || p.status === 'resolved')
+    (p) => p.remoteJid === chatId && !pollCommands.isLineupDisabledPoll(p) && (p.status === 'active' || p.status === 'filled' || p.status === 'stopped' || p.status === 'resolved')
   );
   if (!hasActivePollForLineup) return null;
 
@@ -1738,7 +1738,7 @@ async function startBot() {
             createdAt: new Date().toISOString(),
             status: 'active',
             isManual: true,
-            lineupGeneration: 'none',
+            lineupGeneration: 'manual',
             namedPlayers: combinedNamed,
             slotCheck: Boolean(interpretation.slotCheck),
             creator: { name: creatorName, jid: creatorJid },

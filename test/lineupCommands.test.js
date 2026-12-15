@@ -1084,5 +1084,222 @@ COURT 5 - Anupam - Som - Vik - VJ`;
         getGroupMetadataCache().clear();
       }
     });
+
+    it('ignores and rejects lineupGeneration=none polls in passive parsing, !setlineup, !appendlineup, and parse_lineup while matching manual polls', async () => {
+      const { parseLineupWithLLM } = require('../lib/commands/lineupCommands');
+      const { handleGroupLineup } = require('../index');
+      const groupJid = '120363555555555557@g.us';
+      const senderJid = '11111111111@s.whatsapp.net';
+
+      const nonePoll = {
+        remoteJid: groupJid,
+        name: 'Social Hit 7pm',
+        when: 'Today 7:00pm',
+        size: 4,
+        status: 'filled',
+        lineupGeneration: 'none',
+        lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'],
+        lastSchedule: null
+      };
+      const manualPoll = {
+        remoteJid: groupJid,
+        name: 'Competitive Doubles 7pm',
+        when: 'Today 7:00pm',
+        size: 4,
+        status: 'filled',
+        lineupGeneration: 'manual',
+        lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'],
+        lastSchedule: null
+      };
+
+      // 1. Only a 'none' poll in chat: findBestMatchingPollForLineup, parseLineupWithLLM, handleGroupLineup, !setlineup, !appendlineup, parse_lineup
+      const noneOnlyPolls = new Map([['poll_none_only', nonePoll]]);
+      const matchNone = findBestMatchingPollForLineup({
+        activePolls: noneOnlyPolls,
+        latestPollIdByChat: new Map([[groupJid, 'poll_none_only']]),
+        chatId: groupJid,
+        lineup: { time: '7pm', players: ['Alice', 'Bob', 'Charlie', 'Dave'] }
+      });
+      assert.equal(matchNone?.targetPollId || null, null);
+
+      const llmNone = await parseLineupWithLLM('Alice & Bob vs Charlie & Dave at 7pm', groupJid, noneOnlyPolls, 'Alice');
+      assert.equal(llmNone, null);
+
+      const sentReactions = [];
+      const mockSock = {
+        user: { id: 'bot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => {
+          sentReactions.push({ jid, content });
+          return { key: { id: 'react_1' } };
+        }
+      };
+      const groupNoneRes = await handleGroupLineup(
+        mockSock,
+        'Court 1: Alice & Bob vs Charlie & Dave',
+        groupJid,
+        'Alice',
+        { key: { remoteJid: groupJid, id: 'msg_none_grp' } },
+        { activePolls: noneOnlyPolls, latestPollIdByChat: new Map([[groupJid, 'poll_none_only']]), persistPolls: () => {}, messageStore: new Map() }
+      );
+      assert.equal(groupNoneRes, null);
+      assert.equal(sentReactions.length, 0);
+
+      const ctxNoneOnly = {
+        activePolls: noneOnlyPolls,
+        latestPollIdByChat: new Map([[groupJid, 'poll_none_only']]),
+        persistPolls: () => {},
+        messageStore: new Map()
+      };
+      const setErrExplicit = await handleLineupCommand(
+        mockSock,
+        '!setlineup poll_none_only Court 1: Alice & Bob vs Charlie & Dave',
+        groupJid,
+        'Alice',
+        senderJid,
+        null,
+        ctxNoneOnly
+      );
+      assert.match(setErrExplicit, /lineup handling is disabled|lineups=none/i);
+
+      const appendErrChat = await handleLineupCommand(
+        mockSock,
+        '!appendlineup Court 2: Eve & Frank vs Grace & Henry',
+        groupJid,
+        'Alice',
+        senderJid,
+        null,
+        ctxNoneOnly
+      );
+      assert.match(appendErrChat, /lineup handling is disabled|lineups=none/i);
+
+      const toolErrExplicit = await executeLineupTool(
+        mockSock,
+        'parse_lineup',
+        { pollName: 'Social Hit', text: 'Court 1: Alice & Bob vs Charlie & Dave' },
+        'Alice',
+        groupJid,
+        { key: { remoteJid: groupJid, participant: senderJid, id: 'm_none_tool' } },
+        ctxNoneOnly
+      );
+      assert.match(toolErrExplicit, /lineup handling is disabled|lineups=none/i);
+      assert.equal(nonePoll.lastSchedule, null);
+
+      // 2. When both 'none' and 'manual' polls exist, passive matching & tools choose 'manual' poll
+      const mixedPolls = new Map([
+        ['poll_none_only', nonePoll],
+        ['poll_manual_target', manualPoll]
+      ]);
+      const matchMixed = findBestMatchingPollForLineup({
+        activePolls: mixedPolls,
+        latestPollIdByChat: new Map([[groupJid, 'poll_none_only']]),
+        chatId: groupJid,
+        lineup: { time: '7pm', players: ['Alice', 'Bob', 'Charlie', 'Dave'] }
+      });
+      assert.ok(matchMixed);
+      assert.equal(matchMixed.targetPollId, 'poll_manual_target');
+    });
+
+    it('handleManualLineup assigns Ball Duty immediately without ensureRated and preserves !ballduty swap across edits', async () => {
+      const pairHistory = require('../lib/pairHistory');
+      const groupJid = '120363555555555558@g.us';
+      const origEnsureRated = ratings.ensureRated;
+      let ensureRatedCalled = false;
+      ratings.ensureRated = async () => {
+        ensureRatedCalled = true;
+      };
+
+      try {
+        pairHistory.reset(groupJid);
+        const targetPoll = {
+          remoteJid: groupJid,
+          name: 'Manual Ball Duty Poll',
+          when: 'Today 7pm',
+          size: 8,
+          status: 'filled',
+          lineupGeneration: 'manual',
+          prebookedCourts: [{ court: 'Court 1', player: 'Alice' }],
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'],
+          lastSchedule: null
+        };
+        const ctx = {
+          activePolls: new Map([['poll_bd_manual', targetPoll]]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_bd_manual']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async () => ({ key: { id: 'react_bd' } })
+        };
+
+        // 1. Initial manual lineup assigns Ball Duty onto lastSchedule & pairHistory
+        await handleManualLineup(
+          mockSock,
+          groupJid,
+          'Alice',
+          {
+            time: '7pm',
+            players: ['Alice', 'Bob', 'Charlie', 'Dave'],
+            sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+          },
+          { key: { remoteJid: groupJid, id: 'm_bd_1' } },
+          'Court 1: Alice & Bob vs Charlie & Dave',
+          ctx
+        );
+        assert.equal(ensureRatedCalled, false);
+        assert.ok(targetPoll.lastSchedule.sets[0].courts[0].ballDuty?.playerName);
+        assert.equal(targetPoll.lastSchedule.ballDuty.length, 1);
+
+        // 2. Swap ball duty to a different player via pairHistory.reassignBallDuty
+        const initialDutyPlayer = targetPoll.lastSchedule.sets[0].courts[0].ballDuty.playerName;
+        const swappedTarget = ['Bob', 'Charlie', 'Dave'].find((p) => p !== initialDutyPlayer);
+        const swapRes = pairHistory.reassignBallDuty({ chatId: groupJid, pollId: 'poll_bd_manual', playerQuery: swappedTarget });
+        assert.equal(swapRes.ok, true);
+
+        // 3. Append Court 2 -> Court 1 keeps swapped player, Court 2 gets assigned a player
+        await handleManualLineup(
+          mockSock,
+          groupJid,
+          'Alice',
+          {
+            time: '7pm',
+            players: ['Eve', 'Frank', 'Grace', 'Henry'],
+            sets: [{ set: 1, courts: [{ court: 2, teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Henry'] }] }]
+          },
+          { key: { remoteJid: groupJid, id: 'm_bd_2' } },
+          '!appendlineup Court 2: Eve & Frank vs Grace & Henry',
+          ctx,
+          { append: true, targetPollId: 'poll_bd_manual', targetPollState: targetPoll }
+        );
+        assert.equal(targetPoll.lastSchedule.sets[0].courts[0].ballDuty.playerName, swappedTarget);
+        assert.ok(targetPoll.lastSchedule.sets[0].courts[1].ballDuty?.playerName);
+
+        // 4. Non-append edit removing swappedTarget from Court 1 -> re-assigns Court 1 to an active player on Court 1
+        const remainingPlayers = ['Alice', 'Bob', 'Charlie', 'Dave'].filter((p) => p !== swappedTarget).concat(['Zack']);
+        await handleManualLineup(
+          mockSock,
+          groupJid,
+          'Alice',
+          {
+            time: '7pm',
+            players: remainingPlayers,
+            sets: [{ set: 1, courts: [{ court: 1, teamA: remainingPlayers.slice(0, 2), teamB: remainingPlayers.slice(2, 4) }] }]
+          },
+          { key: { remoteJid: groupJid, id: 'm_bd_3' } },
+          `!setlineup Court 1: ${remainingPlayers[0]} & ${remainingPlayers[1]} vs ${remainingPlayers[2]} & ${remainingPlayers[3]}`,
+          ctx,
+          { targetPollId: 'poll_bd_manual', targetPollState: targetPoll }
+        );
+        assert.notEqual(targetPoll.lastSchedule.sets[0].courts[0].ballDuty.playerName, swappedTarget);
+        assert.ok(remainingPlayers.includes(targetPoll.lastSchedule.sets[0].courts[0].ballDuty.playerName));
+      } finally {
+        ratings.ensureRated = origEnsureRated;
+        pairHistory.reset(groupJid);
+        for (const sub of ['pair-history', 'player-activity']) {
+          const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+          try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+        }
+      }
+    });
   });
 });

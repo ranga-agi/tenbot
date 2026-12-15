@@ -757,10 +757,22 @@ describe('pollSimulation', () => {
       );
 
       assert.match(res, /Mock Poll Simulation/i);
-      assert.match(res, /Lineup Generation:\*\s*None \(manual only\)/i);
+      assert.match(res, /Lineup Generation:\*\s*None \(disabled\)/i);
       assert.match(res, /Reminders:\*\s*Off/i);
       assert.match(res, /Slot Check:\*\s*Enabled/i);
       assert.match(res, /Look Around:\*\s*1 hour/i);
+
+      recurringPolls.get("rec_sim_flags").lineupGeneration = "manual";
+      recurringPolls.get("rec_sim_flags").lineupLeadTime = 45;
+      const resManual = await routeCommand(
+        sock,
+        "!simulaterecurring rec_sim_flags",
+        "120363402559062529@g.us",
+        "Alice",
+        { key: { participant: "alice@s.whatsapp.net", remoteJid: "120363402559062529@g.us" } },
+        context
+      );
+      assert.match(resManual, /Lineup Generation:\*\s*Manual \(post infographic 45 mins before play time\)/i);
     });
   });
 });

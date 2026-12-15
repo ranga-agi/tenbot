@@ -431,10 +431,12 @@ describe('Opt-In (Yes/No) Poll Size Cap Feature', () => {
         }], ctx);
       }
 
-      // Manual !matchups slices to 4
+      // Manual !matchups slices to 4 (and pins the infographic without unpinning the poll)
+      const beforeImgCount = sent.length;
       await generateMatchupsFromPoll(sock, CHAT_ID, res.pollId, null, {}, ctx);
-      const imgMsg = sent[sent.length - 1]?.content || {};
-      assert.ok(Buffer.isBuffer(imgMsg.image));
+      const imgSent = sent.slice(beforeImgCount).find((m) => Buffer.isBuffer(m.content?.image));
+      assert.ok(imgSent && Buffer.isBuffer(imgSent.content.image));
+      assert.ok(sent.slice(beforeImgCount).some((m) => m.content?.pin?.id === imgSent.id && m.content?.type === 1));
       assert.deepEqual(state.lastPlayers, ['Player1', 'Player2', 'Player3', 'Player4']);
 
       await generateMatchupsFromPoll(sock, CHAT_ID, res.pollId, null, { textOnly: true }, ctx);
