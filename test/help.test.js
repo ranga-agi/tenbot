@@ -192,7 +192,7 @@ describe('help', () => {
       assert.equal(overview.includes('!suspendcert'), false);
 
       // No --group options inside group chat
-      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds', 'leaderboard']) {
+      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds', 'leaderboard', 'setlineup']) {
         const topicHelp = helpText(topic, caps);
         assert.equal(topicHelp.includes('--group='), false, `Topic "${topic}" should not advertise --group inside group chat`);
       }
@@ -259,6 +259,7 @@ describe('help', () => {
       assert.match(helpText('courts', dmAdminCaps), /--group=/);
       assert.match(helpText('reset', dmAdminCaps), /--group=/);
       assert.match(helpText('modifycourt', dmAdminCaps), /--group=/);
+      assert.match(helpText('setlineup', dmAdminCaps), /--group=/);
       assert.match(helpText('ratings', dmAdminCaps), /!refreshratings .*--group=/);
       assert.match(helpText('groups', dmAdminCaps), /Unknown command/);
 

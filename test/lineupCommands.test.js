@@ -1,5 +1,8 @@
-const { describe, it } = require('node:test');
+const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { DATA_DIR } = require('../lib/paths');
 const {
   isSamePlayerName,
   levenshteinDistance,
@@ -10,11 +13,17 @@ const {
   extractTimeFromLineupMessage,
   getPollMatchTime,
   findBestMatchingPollForLineup,
+  parseSetLineupCommand,
+  mergeLineups,
   reconcileMissingPlayer,
   handleManualLineup,
+  handleLineupCommand,
   executeLineupTool,
   LINEUP_PARSER_TOOL
 } = require('../lib/commands/lineupCommands');
+const { routeCommand } = require('../lib/commands/index');
+const groupsConfig = require('../lib/groupsConfig');
+const { getGroupMetadataCache } = require('../lib/commands/groupCommands');
 const ratings = require('../lib/ratings');
 
 describe('lineupCommands', () => {
@@ -829,6 +838,251 @@ COURT 5 - Anupam - Som - Vik - VJ`;
       assert.equal(res3.sets[0].courts.length, 1);
       assert.deepEqual(res3.sets[0].courts[0].teamA, ['Anupam', 'Som']);
       assert.deepEqual(res3.sets[0].courts[0].teamB, ['Vik']);
+    });
+  });
+
+  describe('parseSetLineupCommand & mergeLineups', () => {
+    it('parses flags, poll targets, curly quotes, and preserves multiline sets', () => {
+      const p1 = parseSetLineupCommand('!setlineup --group=“Alpha Tennis” 7pm Court 1: Alice & Bob vs Charlie & Dave');
+      assert.equal(p1.command, 'setlineup');
+      assert.equal(p1.groupQuery, 'Alpha Tennis');
+      assert.equal(p1.pollTarget, '7pm');
+      assert.equal(p1.append, false);
+      assert.equal(p1.lineupText, 'Court 1: Alice & Bob vs Charlie & Dave');
+
+      const p2 = parseSetLineupCommand('!appendlineup --group=EMT 9:30am\nSet 1:\nCourt 2: Eve & Frank vs Grace & Henry');
+      assert.equal(p2.command, 'appendlineup');
+      assert.equal(p2.groupQuery, 'EMT');
+      assert.equal(p2.pollTarget, '9:30am');
+      assert.equal(p2.append, true);
+      assert.equal(p2.lineupText, 'Set 1:\nCourt 2: Eve & Frank vs Grace & Henry');
+    });
+
+    it('merges new courts and sets onto existing schedule without colliding court numbers', () => {
+      const existing = {
+        type: 'doubles',
+        time: '7:00pm',
+        players: ['Alice', 'Bob', 'Charlie', 'Dave'],
+        sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+      };
+      const added = {
+        type: 'doubles',
+        time: null,
+        players: ['Eve', 'Frank', 'Grace', 'Henry'],
+        sets: [
+          { set: 1, courts: [{ court: 1, teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Henry'] }] },
+          { set: 2, courts: [{ court: 1, teamA: ['Alice', 'Charlie'], teamB: ['Bob', 'Dave'] }] }
+        ]
+      };
+      const merged = mergeLineups(existing, added);
+      assert.equal(merged.sets.length, 2);
+      assert.equal(merged.sets[0].courts.length, 2);
+      assert.equal(merged.sets[0].courts[0].court, 1);
+      assert.equal(merged.sets[0].courts[1].court, 2);
+      assert.equal(merged.sets[1].courts[0].court, 1);
+      assert.equal(merged.players.length, 8);
+    });
+  });
+
+  describe('!setlineup / !appendlineup command & DM --group', () => {
+    after(() => {
+      for (const gid of ['120363555555555555@g.us', '120363555555555556@g.us', '120363666666666666@g.us']) {
+        for (const sub of ['pair-history', 'player-activity']) {
+          const fp = path.join(DATA_DIR, sub, `${gid}.json`);
+          try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+        }
+      }
+    });
+
+    it('sets and appends multiline lineups in a group chat via routeCommand', async () => {
+      const groupJid = '120363555555555555@g.us';
+      const senderJid = '11111111111@s.whatsapp.net';
+      const poll = {
+        remoteJid: groupJid,
+        name: 'Evening Doubles 7pm',
+        when: 'Today 7:00pm',
+        size: 8,
+        status: 'filled',
+        lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave', 'Eve', 'Frank', 'Grace', 'Henry'],
+        lastSchedule: null
+      };
+      const activePolls = new Map([['poll_7pm', poll]]);
+      let persistedCount = 0;
+      const ctx = {
+        activePolls,
+        latestPollIdByChat: new Map([[groupJid, 'poll_7pm']]),
+        persistPolls: () => { persistedCount++; },
+        messageStore: new Map()
+      };
+      const mockSock = {
+        user: { id: 'bot@s.whatsapp.net' },
+        sendMessage: async () => ({ key: { id: 'msg_1' } })
+      };
+      const msg = { key: { remoteJid: groupJid, participant: senderJid, id: 'cmd_1' } };
+
+      const setRes = await routeCommand(
+        mockSock,
+        '!setlineup 7pm\nSet 1:\nCourt 1: Alice & Bob vs Charlie & Dave\nSet 2:\nCourt 1: Alice & Charlie vs Bob & Dave',
+        groupJid,
+        'Alice',
+        msg,
+        ctx
+      );
+      assert.match(setRes, /Set lineup for/);
+      assert.equal(poll.status, 'resolved');
+      assert.equal(poll.manualLineupPosted, true);
+      assert.equal(poll.lastSchedule.sets.length, 2);
+      assert.equal(persistedCount, 1);
+
+      const appendRes = await routeCommand(
+        mockSock,
+        '!appendlineup 7pm Court 2: Eve & Frank vs Grace & Henry',
+        groupJid,
+        'Alice',
+        msg,
+        ctx
+      );
+      assert.match(appendRes, /Appended to lineup for/);
+      assert.equal(poll.lastSchedule.sets[0].courts.length, 2);
+      assert.equal(poll.lastSchedule.players.length, 8);
+      assert.equal(persistedCount, 2);
+    });
+
+    it('targets a specific multi_time slot when setting a lineup', async () => {
+      const groupJid = '120363555555555556@g.us';
+      const senderJid = '11111111111@s.whatsapp.net';
+      const slot8 = { label: '8:00 AM', timeDisplay: '8:00 AM', status: 'active', lastPlayers: [], lastSchedule: null };
+      const slot930 = { label: '9:30 AM', timeDisplay: '9:30 AM', status: 'active', lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'], lastSchedule: null };
+      const poll = {
+        remoteJid: groupJid,
+        type: 'multi_time',
+        name: 'Saturday Sessions',
+        when: 'Saturday 8am, 9:30am',
+        status: 'active',
+        timeSlots: [slot8, slot930]
+      };
+      const ctx = {
+        activePolls: new Map([['poll_multi', poll]]),
+        persistPolls: () => {},
+        messageStore: new Map()
+      };
+
+      const res = await handleLineupCommand(
+        { user: { id: 'bot@s.whatsapp.net' } },
+        '!setlineup 9:30am Alice & Bob vs Charlie & Dave',
+        groupJid,
+        'Alice',
+        senderJid,
+        null,
+        ctx
+      );
+      assert.match(res, /Set lineup for "Saturday Sessions" \(9:30 AM\)/);
+      assert.equal(slot930.manualLineupPosted, true);
+      assert.equal(slot930.status, 'resolved');
+      assert.equal(slot8.lastSchedule, null);
+      assert.equal(poll.status, 'active');
+    });
+
+    it('supports --group from DM (admin allowed, non-admin rejected) and executeLineupTool group/append', async () => {
+      const origRaw = groupsConfig.loadRawConfig();
+      const origIsSuper = groupsConfig.isSuperAdmin;
+      const groupJid = '120363666666666666@g.us';
+      const adminJid = '33333333333@s.whatsapp.net';
+      const memberJid = '44444444444@s.whatsapp.net';
+      const dmChatId = adminJid;
+
+      try {
+        groupsConfig.saveRawConfig({
+          groups: {
+            [groupJid]: { name: 'EMT', alias: 'emt', sport: 'tennis' }
+          }
+        });
+        groupsConfig.reloadConfig();
+        groupsConfig.isSuperAdmin = () => false;
+        getGroupMetadataCache().clear();
+
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          groupMetadata: async (jid) => jid === groupJid ? {
+            id: groupJid,
+            subject: 'EMT',
+            participants: [
+              { id: adminJid, admin: 'admin' },
+              { id: memberJid, admin: null }
+            ]
+          } : null,
+          groupFetchAllParticipating: async () => ({
+            [groupJid]: {
+              id: groupJid,
+              subject: 'EMT',
+              participants: [
+                { id: adminJid, admin: 'admin' },
+                { id: memberJid, admin: null }
+              ]
+            }
+          }),
+          sendMessage: async () => ({ key: { id: 'm_dm' } })
+        };
+
+        const poll = {
+          remoteJid: groupJid,
+          name: 'EMT 7pm',
+          when: 'Today 7:00pm',
+          size: 8,
+          status: 'active',
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave']
+        };
+        const ctx = {
+          activePolls: new Map([['poll_emt', poll]]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+
+        const denied = await handleLineupCommand(
+          mockSock,
+          '!setlineup --group=EMT 7pm Court 1: Alice & Bob vs Charlie & Dave',
+          memberJid,
+          'Member',
+          memberJid,
+          null,
+          ctx
+        );
+        assert.match(denied, /Only group admins/i);
+
+        const dmSet = await handleLineupCommand(
+          mockSock,
+          '!setlineup --group=EMT 7pm Court 1: Alice & Bob vs Charlie & Dave',
+          dmChatId,
+          'Admin',
+          adminJid,
+          null,
+          ctx
+        );
+        assert.match(dmSet, /Set lineup for "EMT 7pm" in \*EMT\*/);
+        assert.equal(poll.lastSchedule.sets[0].courts.length, 1);
+
+        const toolAppend = await executeLineupTool(
+          mockSock,
+          'parse_lineup',
+          {
+            group: 'EMT',
+            pollName: '7pm',
+            append: true,
+            text: 'Court 2: Eve & Frank vs Grace & Henry'
+          },
+          'Admin',
+          dmChatId,
+          { key: { remoteJid: dmChatId, participant: adminJid, id: 'm_tool' } },
+          ctx
+        );
+        assert.match(toolAppend, /Successfully appended to lineup/);
+        assert.equal(poll.lastSchedule.sets[0].courts.length, 2);
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuper;
+        if (origRaw) groupsConfig.saveRawConfig(origRaw);
+        groupsConfig.reloadConfig();
+        getGroupMetadataCache().clear();
+      }
     });
   });
 });
