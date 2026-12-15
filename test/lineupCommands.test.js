@@ -14,10 +14,12 @@ const {
   getPollMatchTime,
   findBestMatchingPollForLineup,
   parseSetLineupCommand,
+  parsePublishLineupCommand,
   mergeLineups,
   reconcileMissingPlayer,
   handleManualLineup,
   handleLineupCommand,
+  handlePublishLineupCommand,
   executeLineupTool,
   LINEUP_PARSER_TOOL
 } = require('../lib/commands/lineupCommands');
@@ -1300,6 +1302,272 @@ COURT 5 - Anupam - Som - Vik - VJ`;
           try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
         }
       }
+    });
+
+    describe('!publishlineup / !postlineup', () => {
+      it('parses !publishlineup and !postlineup options and targets', () => {
+        assert.deepEqual(parsePublishLineupCommand('!publishlineup'), {
+          command: 'publishlineup',
+          groupQuery: null,
+          pollTarget: null,
+          textOnly: false
+        });
+        assert.deepEqual(parsePublishLineupCommand('!postlineup 7pm --text'), {
+          command: 'postlineup',
+          groupQuery: null,
+          pollTarget: '7pm',
+          textOnly: true
+        });
+        assert.deepEqual(parsePublishLineupCommand('!publishlineup --group="EMT" --poll=rec_1'), {
+          command: 'publishlineup',
+          groupQuery: 'EMT',
+          pollTarget: 'rec_1',
+          textOnly: false
+        });
+        assert.equal(parsePublishLineupCommand('!matchups 7pm'), null);
+      });
+
+      it('re-publishes the saved manual lineup infographic on demand for a fallback poll', async () => {
+        const pairHistory = require('../lib/pairHistory');
+        const groupJid = '120363888888888801@g.us';
+        const senderJid = '99999999901@s.whatsapp.net';
+        pairHistory.reset(groupJid);
+
+        const sentPayloads = [];
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async (jid, payload) => {
+            sentPayloads.push({ jid, payload });
+            return { key: { remoteJid: jid, id: `sent_${sentPayloads.length}`, fromMe: true } };
+          }
+        };
+
+        const targetPoll = {
+          remoteJid: groupJid,
+          name: 'Evening Doubles 7pm',
+          when: 'Tomorrow 7:00pm',
+          playAt: '2026-12-17T03:00:00.000Z', // Tomorrow 7:00 PM PST
+          size: 4,
+          status: 'filled',
+          lineupGeneration: 'fallback',
+          lineupLeadTime: 30,
+          lineupReminderSent: true,
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'],
+          lastSchedule: null
+        };
+        const ctx = {
+          activePolls: new Map([['poll_fallback_pub', targetPoll]]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_fallback_pub']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+
+        try {
+          // Record manual lineup message (e.g. posted in chat for a fallback poll)
+          await handleManualLineup(
+            mockSock,
+            groupJid,
+            'Alice',
+            {
+              time: '7pm',
+              players: ['Alice', 'Bob', 'Charlie', 'Dave'],
+              sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+            },
+            { key: { remoteJid: groupJid, id: 'manual_msg_1' } },
+            'Court 1: Alice & Bob vs Charlie & Dave',
+            ctx
+          );
+          sentPayloads.length = 0; // ignore 🤖 reaction
+
+          // Any group member (not admin) can publish the saved manual lineup infographic on demand
+          const msg = { key: { remoteJid: groupJid, participant: senderJid, id: 'cmd_pub_1' } };
+          const res = await routeCommand(mockSock, '!publishlineup', groupJid, 'Bob', msg, ctx);
+          assert.equal(res, '');
+
+          const imageMsgs = sentPayloads.filter((s) => Buffer.isBuffer(s.payload?.image));
+          assert.equal(imageMsgs.length, 1);
+          assert.equal(imageMsgs[0].jid, groupJid);
+          assert.match(imageMsgs[0].payload.caption, /Matchups & Ball Duty/);
+          assert.match(imageMsgs[0].payload.caption, /Ball Duty:/);
+
+          // Plain text via !postlineup --text preserves exact manual pairings
+          sentPayloads.length = 0;
+          const textRes = await routeCommand(mockSock, '!postlineup 7pm --text', groupJid, 'Bob', msg, ctx);
+          assert.equal(textRes, '');
+          const textMsgs = sentPayloads.filter((s) => typeof s.payload?.text === 'string');
+          assert.equal(textMsgs.length, 1);
+          assert.match(textMsgs[0].payload.text, /Alice & Bob vs Charlie & Dave/);
+        } finally {
+          pairHistory.reset(groupJid);
+          for (const sub of ['pair-history', 'player-activity']) {
+            const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+
+      it('publishes infographic when quoting a manual lineup message or targeting a multi_time slot', async () => {
+        const pairHistory = require('../lib/pairHistory');
+        const groupJid = '120363888888888802@g.us';
+        const senderJid = '99999999902@s.whatsapp.net';
+        pairHistory.reset(groupJid);
+
+        const sentPayloads = [];
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async (jid, payload) => {
+            sentPayloads.push({ jid, payload });
+            return { key: { remoteJid: jid, id: `sent_m_${sentPayloads.length}`, fromMe: true } };
+          }
+        };
+
+        const slot8 = {
+          label: '8:00 AM',
+          timeDisplay: '8:00 AM',
+          dayDisplay: 'Saturday',
+          status: 'resolved',
+          manualLineupPosted: true,
+          manualLineupText: '8am\nCourt 1: Alice & Bob vs Charlie & Dave',
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave'],
+          lastSchedule: {
+            type: 'doubles',
+            sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+          }
+        };
+        const slot930 = {
+          label: '9:30 AM',
+          timeDisplay: '9:30 AM',
+          dayDisplay: 'Saturday',
+          status: 'resolved',
+          manualLineupPosted: true,
+          manualLineupText: '9:30am\nCourt 2: Eve & Frank vs Grace & Henry',
+          lastPlayers: ['Eve', 'Frank', 'Grace', 'Henry'],
+          lastSchedule: {
+            type: 'doubles',
+            sets: [{ set: 1, courts: [{ court: 2, teamA: ['Eve', 'Frank'], teamB: ['Grace', 'Henry'] }] }]
+          }
+        };
+        const multiPoll = {
+          remoteJid: groupJid,
+          type: 'multi_time',
+          name: 'Weekend Sessions',
+          when: 'Saturday 8am, 9:30am',
+          status: 'resolved',
+          lineupGeneration: 'fallback',
+          timeSlots: [slot8, slot930]
+        };
+        const ctx = {
+          activePolls: new Map([['poll_multi_pub', multiPoll]]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_multi_pub']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+
+        try {
+          // 1. Target specific multi_time slot
+          const msgSlot = { key: { remoteJid: groupJid, participant: senderJid, id: 'cmd_slot_pub' } };
+          const resSlot = await routeCommand(mockSock, '!publishlineup 9:30am --text', groupJid, 'Eve', msgSlot, ctx);
+          assert.equal(resSlot, '');
+          assert.equal(sentPayloads.length, 1);
+          assert.match(sentPayloads[0].payload.text, /9:30 AM/);
+          assert.match(sentPayloads[0].payload.text, /Eve & Frank vs Grace & Henry/);
+
+          // 2. Quote a manual lineup message without passing pollTarget
+          sentPayloads.length = 0;
+          const quoteMsg = {
+            key: { remoteJid: groupJid, participant: senderJid, id: 'cmd_quote_pub' },
+            message: {
+              extendedTextMessage: {
+                text: '!publishlineup --text',
+                contextInfo: {
+                  stanzaId: 'quoted_lineup_1',
+                  participant: senderJid,
+                  quotedMessage: { conversation: '8am\nCourt 1: Alice & Bob vs Charlie & Dave' }
+                }
+              }
+            }
+          };
+          const resQuote = await routeCommand(mockSock, '!publishlineup --text', groupJid, 'Alice', quoteMsg, ctx);
+          assert.equal(resQuote, '');
+          assert.equal(sentPayloads.length, 1);
+          assert.match(sentPayloads[0].payload.text, /8:00 AM/);
+          assert.match(sentPayloads[0].payload.text, /Alice & Bob vs Charlie & Dave/);
+        } finally {
+          pairHistory.reset(groupJid);
+          for (const sub of ['pair-history', 'player-activity']) {
+            const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+
+      it('returns a helpful message when no poll has a saved lineup and supports DM --group', async () => {
+        const origRaw = groupsConfig.loadRawConfig();
+        const origIsSuper = groupsConfig.isSuperAdmin;
+        const groupJid = '120363888888888803@g.us';
+        const adminJid = '33333333399@s.whatsapp.net';
+        const memberJid = '44444444499@s.whatsapp.net';
+
+        try {
+          groupsConfig.saveRawConfig({
+            groups: { [groupJid]: { name: 'EMT', alias: 'emt', sport: 'tennis' } }
+          });
+          groupsConfig.reloadConfig();
+          groupsConfig.isSuperAdmin = () => false;
+          getGroupMetadataCache().clear();
+
+          const sentPayloads = [];
+          const mockSock = {
+            user: { id: 'bot@s.whatsapp.net' },
+            groupMetadata: async (jid) => jid === groupJid ? {
+              id: groupJid,
+              subject: 'EMT',
+              participants: [
+                { id: adminJid, admin: 'admin' },
+                { id: memberJid, admin: null }
+              ]
+            } : null,
+            groupFetchAllParticipating: async () => ({}),
+            sendMessage: async (jid, payload) => {
+              sentPayloads.push({ jid, payload });
+              return { key: { remoteJid: jid, id: `sent_dm_${sentPayloads.length}`, fromMe: true } };
+            }
+          };
+
+          const emptyCtx = { activePolls: new Map(), latestPollIdByChat: new Map(), persistPolls: () => {}, messageStore: new Map() };
+          const emptyRes = await handlePublishLineupCommand(mockSock, '!publishlineup', groupJid, 'Alice', adminJid, null, emptyCtx);
+          assert.match(emptyRes, /No saved lineup found/);
+
+          // DM non-admin rejected
+          const dmMemberRes = await handlePublishLineupCommand(mockSock, '!publishlineup --group=EMT', memberJid, 'Bob', memberJid, null, emptyCtx);
+          assert.match(dmMemberRes, /Only group admins/);
+
+          // DM admin publishes into target group and gets DM confirmation
+          const pollWithLineup = {
+            remoteJid: groupJid,
+            name: 'DM Pub Test 7pm',
+            when: 'Tomorrow 7:00pm',
+            playAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+            status: 'resolved',
+            manualLineupPosted: true,
+            lastSchedule: {
+              type: 'doubles',
+              sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+            }
+          };
+          const dmCtx = { activePolls: new Map([['poll_dm_pub', pollWithLineup]]), latestPollIdByChat: new Map([[groupJid, 'poll_dm_pub']]), persistPolls: () => {}, messageStore: new Map() };
+          const dmAdminRes = await handlePublishLineupCommand(mockSock, '!publishlineup --group=EMT --text', adminJid, 'Admin', adminJid, null, dmCtx);
+          assert.match(dmAdminRes, /Published lineup infographic.*EMT/);
+          assert.equal(sentPayloads.length, 1);
+          assert.equal(sentPayloads[0].jid, groupJid);
+          assert.match(sentPayloads[0].payload.text, /Alice & Bob vs Charlie & Dave/);
+        } finally {
+          groupsConfig.saveRawConfig(origRaw);
+          groupsConfig.reloadConfig();
+          groupsConfig.isSuperAdmin = origIsSuper;
+          getGroupMetadataCache().clear();
+        }
+      });
     });
   });
 });
