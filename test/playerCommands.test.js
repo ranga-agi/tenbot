@@ -196,9 +196,9 @@ describe('playerCommands', () => {
   });
 
   describe('handleScoreCommand', () => {
-    it('should reject score reports where sides have different numbers of players', () => {
+    it('should accept uneven sides (e.g. 2v1 "Canadian doubles") with def', () => {
       const res = handleScoreCommand('!score Mike & Sara def John 6-4 6-2');
-      assert.match(res, /Both sides need the same number of players/);
+      assert.match(res, /Recorded: Mike & Sara vs John/);
     });
 
     it('should reject invalid syntax', () => {
@@ -206,9 +206,19 @@ describe('playerCommands', () => {
       assert.match(res, /Couldn't parse that/);
     });
 
-    it('should reject uneven sides with vs', () => {
-      const uneven = handleScoreCommand('!score Mike & Sara vs John 6-4 6-2');
-      assert.match(uneven, /Both sides need the same number of players/);
+    it('should accept uneven sides with vs', () => {
+      const res = handleScoreCommand('!score Mike & Sara vs John 6-4 6-2');
+      assert.match(res, /Recorded: Mike & Sara vs John/);
+    });
+
+    it('should accept comma and "with" as player-name delimiters, matching the freeform parser', () => {
+      assert.match(handleScoreCommand('!score Mike, Sara vs John, Alex 6-4 7-5'), /Recorded: Mike & Sara vs John & Alex/);
+      assert.match(handleScoreCommand('!score Mike with Sara def John with Alex 6-4 7-5'), /Recorded: Mike & Sara vs John & Alex/);
+    });
+
+    it('should accept "and" as a set separator ("7-5 and 6-4") without it leaking into player names', () => {
+      const res = handleScoreCommand('!score Jaideep & Daven vs Gaurav & Mausam 7-5 and 6-4');
+      assert.match(res, /Recorded: Jaideep & Daven vs Gaurav & Mausam \(7-5 6-4\)/);
     });
 
     it('should reject an entire multi-score batch if any entry cannot be parsed', () => {
@@ -217,11 +227,10 @@ describe('playerCommands', () => {
       assert.match(res, /No scores were recorded/);
     });
 
-    it('should reject an entire multi-score batch if any entry has uneven sides', () => {
+    it('should accept uneven sides within a multi-score batch', () => {
       const res = handleScoreCommand('!score Mike vs John 6-4; Alice & Sara vs Bob 6-2');
-      assert.match(res, /Error on entry #2/);
-      assert.match(res, /Both sides need the same number of players/);
-      assert.match(res, /No scores were recorded/);
+      assert.match(res, /Recorded 2 match scores/);
+      assert.match(res, /Alice & Sara vs Bob/);
     });
 
     it('should parse "!score A/B vs C/D : 6-2" and resolve players cleanly without leaking punctuation', () => {
