@@ -1615,4 +1615,275 @@ describe('ratings', () => {
       }
     });
   });
+
+  describe("group-scoped named rating entries and !maplid migration with TennisRecord snap", () => {
+    it("isolates same-named unmapped players by group in ratings.json, getAllRatings, and formatRatings", () => {
+      const fs = require("node:fs");
+      const { GROUPS_FILE } = require("../lib/paths");
+      const groupsConfig = require("../lib/groupsConfig");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const { formatRatings } = require("../lib/commands/player/ratings");
+
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+
+      const groupA = "120363000000071111@g.us";
+      const groupB = "120363000000072222@g.us";
+      const otherGroupMemberLid = "71111000000099@lid";
+
+      try {
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: false },
+          groups: {
+            [groupA]: { name: "Group Alpha" },
+            [groupB]: { name: "Group Beta" }
+          }
+        });
+        namesStore.save({
+          [otherGroupMemberLid]: { name: "Member B", fullName: "Member B", groups: { [groupB]: {} } }
+        });
+        namesStore.setGroupMembers(groupA, []);
+        namesStore.setGroupMembers(groupB, [{ lid: otherGroupMemberLid, name: "Member B" }]);
+        ratings.load().players = {};
+
+        // Report scores for unmapped "Alex" in Group A and another unmapped "Alex" in Group B
+        ratings.applyResult(["Alex"], ["Carl"], [[6, 4]], groupA);
+        ratings.applyResult(["Dan"], ["Alex"], [[6, 4]], groupB);
+
+        const players = ratings.load().players;
+        assert.ok(players["alex"], "First unmapped Alex should use base key 'alex'");
+        assert.deepEqual(players["alex"].groups, [groupA]);
+        assert.equal(players["alex"].name, "Alex");
+        assert.equal(players["alex"].rating, 3.02);
+
+        const scopedKeyB = "alex::120363000000072222";
+        assert.ok(players[scopedKeyB], "Second group's unmapped Alex must get a group-scoped key");
+        assert.deepEqual(players[scopedKeyB].groups, [groupB]);
+        assert.equal(players[scopedKeyB].name, "Alex");
+        assert.equal(players[scopedKeyB].rating, 2.98);
+
+        // Per-group findPlayer & getRating resolve strictly to each group's Alex
+        assert.equal(ratings.findPlayer("Alex", null, null, groupA)?.key, "alex");
+        assert.equal(ratings.getRating("Alex", null, groupA), 3.02);
+        assert.equal(ratings.findPlayer("Alex", null, null, groupB)?.key, scopedKeyB);
+        assert.equal(ratings.getRating("Alex", null, groupB), 2.98);
+
+        // getAllRatings & formatRatings isolate Group A vs Group B entries (including unmapped entries not in WhatsApp roster)
+        const listA = formatRatings(groupA);
+        assert.match(listA, /Alex — 3\.02/);
+        assert.doesNotMatch(listA, /Alex — 2\.98/);
+
+        const listB = formatRatings(groupB);
+        assert.match(listB, /Alex — 2\.98/);
+        assert.doesNotMatch(listB, /Alex — 3\.02/);
+      } finally {
+        for (const cg of [groupA, groupB]) {
+          if (namesStore.getAllGroupMemberships) namesStore.getAllGroupMemberships().delete(cg);
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+
+    it("migrates matching group-scoped named entry and scores on !maplid, snapping to TennisRecord when found and preserving rating otherwise", async () => {
+      const fs = require("node:fs");
+      const { GROUPS_FILE } = require("../lib/paths");
+      const groupsConfig = require("../lib/groupsConfig");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const stats = require("../lib/stats");
+      const tennisRecord = require("../lib/tennisRecord");
+      const { handlePlayerCommand } = require("../lib/commands/player");
+      const { getGroupMetadataCache } = require("../lib/commands/groupCommands");
+
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const metaCache = getGroupMetadataCache();
+
+      const groupA = "120363000000073333@g.us";
+      const groupB = "120363000000074444@g.us";
+      const origMetaA = metaCache.get(groupA);
+      const origMetaB = metaCache.get(groupB);
+      const scoresFileA = stats.getScoresFilePath(groupA);
+      const scoresFileB = stats.getScoresFilePath(groupB);
+      const origScoresA = fs.existsSync(scoresFileA) ? fs.readFileSync(scoresFileA, "utf-8") : null;
+      const origScoresB = fs.existsSync(scoresFileB) ? fs.readFileSync(scoresFileB, "utf-8") : null;
+
+      const adminBLid = "74444000000001@lid";
+      const alexBLid = "74444000000002@lid";
+      const samBLid = "74444000000003@lid";
+      const patBLid = "74444000000004@lid";
+
+      try {
+        tennisRecord.config.isEnabled = () => true;
+        groupsConfig.isSuperAdmin = () => false;
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true },
+          groups: {
+            [groupA]: { name: "Group A", tennisRecordEnabled: true },
+            [groupB]: { name: "Group B", tennisRecordEnabled: true }
+          }
+        });
+
+        metaCache.set(groupA, { id: groupA, subject: "Group A", participants: [] });
+        metaCache.set(groupB, {
+          id: groupB,
+          subject: "Group B",
+          participants: [
+            { id: "14085554401@s.whatsapp.net", lid: adminBLid, admin: "admin" },
+            { id: alexBLid, lid: alexBLid, admin: null },
+            { id: samBLid, lid: samBLid, admin: null },
+            { id: patBLid, lid: patBLid, admin: null }
+          ]
+        });
+
+        namesStore.save({
+          [adminBLid]: { name: "Admin B", fullName: "Admin B", groups: { [groupB]: {} } },
+          [alexBLid]: { name: "Player", fullName: null, groups: { [groupB]: {} } },
+          [samBLid]: { name: "Player", fullName: null, groups: { [groupB]: {} } },
+          [patBLid]: { name: "Player", fullName: null, groups: { [groupB]: {} } }
+        });
+        namesStore.setGroupMembers(groupA, []);
+        namesStore.setGroupMembers(groupB, metaCache.get(groupB).participants);
+
+        // Seed unmapped entries in both groups + scores recorded before !maplid
+        ratings.load().players = {
+          "alex": { name: "Alex", groups: [groupA], rating: 3.12, locallyModified: true, tennisRecord: true },
+          "alex::120363000000074444": { name: "Alex", groups: [groupB], rating: 3.04, locallyModified: true, tennisRecord: true },
+          "sam::120363000000074444": { name: "Sam", groups: [groupB], rating: 3.06, locallyModified: true, tennisRecord: true },
+          "pat::120363000000074444": { name: "Pat", groups: [groupB], rating: 3.08, locallyModified: true, tennisRecord: true }
+        };
+        ratings.save();
+
+        stats.recordMatch(["Alex"], ["Opp A"], "6-3", { sets: [[6, 3]], chatId: groupA });
+        stats.recordMatch(["Alex", "Sam"], ["Opp B1", "Opp B2"], "6-4", { sets: [[6, 4]], chatId: groupB });
+
+        tennisRecord.fetchTennisRecordRating = async (name) => {
+          if (/alex/i.test(name)) {
+            return {
+              success: true,
+              tennisRecord: true,
+              rating: 3.75,
+              profileUrl: "https://www.tennisrecord.com/adult/profile.aspx?playername=Alex",
+              location: "San Jose, CA"
+            };
+          }
+          if (/pat/i.test(name)) {
+            return {
+              success: true,
+              tennisRecord: true,
+              rating: null,
+              profileUrl: "https://www.tennisrecord.com/adult/profile.aspx?playername=Pat",
+              location: "Unrated"
+            };
+          }
+          return {
+            success: false,
+            tennisRecord: false,
+            rating: null,
+            profileUrl: null,
+            location: null,
+            reason: "not_found"
+          };
+        };
+
+        const sock = {
+          groupMetadata: async (gId) => metaCache.get(gId),
+          onWhatsApp: async (...phones) => {
+            const out = [];
+            for (const p of phones) {
+              if (p === "+14085552222") out.push({ jid: "14085552222@s.whatsapp.net", exists: true, lid: alexBLid });
+              if (p === "+14085553333") out.push({ jid: "14085553333@s.whatsapp.net", exists: true, lid: samBLid });
+              if (p === "+14085554444") out.push({ jid: "14085554444@s.whatsapp.net", exists: true, lid: patBLid });
+            }
+            return out;
+          }
+        };
+
+        // 1. Map Alex in Group B -> migrates Group B's alex entry, snaps to TR 3.75, leaves Group A's alex intact
+        const resAlex = await handlePlayerCommand(sock, "!maplid Alex = +14085552222", groupB, "Admin B", adminBLid);
+        assert.match(resAlex, /Mapped \*Alex\*/);
+        assert.match(resAlex, /TennisRecord rating 3\.75/);
+
+        const players = ratings.load().players;
+        assert.ok(players["alex"], "Group A's same-named 'alex' entry must NOT be stolen or removed");
+        assert.equal(players["alex"].rating, 3.12);
+        assert.equal(players["alex::120363000000074444"], undefined, "Group B's named key must be removed");
+        assert.equal(players[alexBLid]?.rating, 3.75);
+        assert.equal(players[alexBLid]?.locallyModified, false);
+        assert.equal(players[alexBLid]?.tennisRecord, true);
+        assert.equal(players[alexBLid]?.tennisRecordLocation, "San Jose, CA");
+        assert.equal(players[alexBLid]?.groups, undefined);
+
+        // 2. Map Sam in Group B -> TR not_found -> migrates named entry & preserves score-adjusted rating 3.06
+        const resSam = await handlePlayerCommand(sock, "!maplid Sam = +14085553333", groupB, "Admin B", adminBLid);
+        assert.match(resSam, /Mapped \*Sam\*/);
+        assert.match(resSam, /Migrated existing rating entry \(3\.06\) to LID/);
+        assert.equal(players["sam::120363000000074444"], undefined);
+        assert.equal(players[samBLid]?.rating, 3.06);
+        assert.equal(players[samBLid]?.tennisRecord, false);
+
+        // 3. Map Pat in Group B -> TR profile exists but Unrated (rating: null) -> preserves 3.08 and saves URL
+        const resPat = await handlePlayerCommand(sock, "!maplid Pat = +14085554444", groupB, "Admin B", adminBLid);
+        assert.match(resPat, /Mapped \*Pat\*/);
+        assert.match(resPat, /Migrated existing rating entry \(3\.08\) to LID/);
+        assert.equal(players["pat::120363000000074444"], undefined);
+        assert.equal(players[patBLid]?.rating, 3.08);
+        assert.equal(players[patBLid]?.locallyModified, true);
+        assert.equal(players[patBLid]?.tennisRecord, true);
+        assert.equal(players[patBLid]?.tennisRecordUrl, "https://www.tennisrecord.com/adult/profile.aspx?playername=Pat");
+
+        // 4. Past scores in Group B were migrated to canonical LIDs, while Group A scores stayed intact
+        const diskScoresB = JSON.parse(fs.readFileSync(scoresFileB, "utf-8"));
+        assert.deepEqual(diskScoresB[0].winners, [alexBLid, samBLid]);
+        const diskScoresA = JSON.parse(fs.readFileSync(scoresFileA, "utf-8"));
+        assert.deepEqual(diskScoresA[0].winners, ["Alex"]);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        if (origMetaA) metaCache.set(groupA, origMetaA); else metaCache.delete(groupA);
+        if (origMetaB) metaCache.set(groupB, origMetaB); else metaCache.delete(groupB);
+        if (origScoresA !== null) fs.writeFileSync(scoresFileA, origScoresA, "utf-8");
+        else if (fs.existsSync(scoresFileA)) fs.unlinkSync(scoresFileA);
+        if (origScoresB !== null) fs.writeFileSync(scoresFileB, origScoresB, "utf-8");
+        else if (fs.existsSync(scoresFileB)) fs.unlinkSync(scoresFileB);
+        for (const cg of [groupA, groupB]) {
+          if (namesStore.getAllGroupMemberships) namesStore.getAllGroupMemberships().delete(cg);
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+  });
 });
