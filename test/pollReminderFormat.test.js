@@ -501,7 +501,11 @@ describe('Poll Reminder Format & @Mentions', () => {
       const context = {
         activePolls,
         recurringPolls: new Map(),
-        messageStore: new Map(),
+        messageStore: new Map([
+          [`${chatA}:poll_a_7pm`, { pollCreationMessage: { name: '🎾 Group A 7pm' } }],
+          [`${chatB}:poll_b_7pm`, { pollCreationMessage: { name: '🎾 Group B 7pm' } }],
+          [`${chatB}:poll_b_9pm`, { pollCreationMessage: { name: '🎾 Group B 9pm' } }]
+        ]),
         persistPolls: () => {},
         now
       };

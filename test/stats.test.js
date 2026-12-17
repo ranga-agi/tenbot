@@ -1874,6 +1874,93 @@ describe('stats', () => {
           resetStatsStore();
         }
       });
+
+      it('should display full names across !score, !scores, !scores <player>, and legacy match display when displayNameStyle=fullname', () => {
+        const GROUP_ID = '120363403838804891@g.us';
+        const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+        const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+        const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+        const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+        const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+        const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+        const origGroupNamesRaw = groupNamesFile && fs.existsSync(groupNamesFile) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+        const origGetDisplayNameStyle = groupsConfig.getDisplayNameStyle;
+        const { loadGroupScores } = require('../lib/stats');
+        let currentStyle = 'fullname';
+
+        try {
+          resetStatsStore();
+          groupsConfig.getDisplayNameStyle = (id) => (id === GROUP_ID ? currentStyle : 'whatsapp');
+          namesStore.setName('5551001@lid', 'AliceWA', ['Ali'], '14085551001@s.whatsapp.net');
+          namesStore.setFullName('5551001@lid', 'Alice Anderson');
+          namesStore.setName('5551002@lid', 'BobWA', [], '14085551002@s.whatsapp.net');
+          namesStore.setFullName('5551002@lid', 'Bob Barker');
+          namesStore.setName('5551003@lid', 'CarolWA', [], '14085551003@s.whatsapp.net');
+          namesStore.setGroupMembers(GROUP_ID, [
+            { lid: '5551001@lid', id: '14085551001@s.whatsapp.net' },
+            { lid: '5551002@lid', id: '14085551002@s.whatsapp.net' },
+            { lid: '5551003@lid', id: '14085551003@s.whatsapp.net' }
+          ]);
+          ratings.setRating('5551001@lid', 3.5, { jid: '5551001@lid', chatId: GROUP_ID });
+          ratings.setRating('5551002@lid', 3.5, { jid: '5551002@lid', chatId: GROUP_ID });
+          ratings.setRating('5551003@lid', 3.5, { jid: '5551003@lid', chatId: GROUP_ID });
+
+          const scoreOut = handleScoreCommand('!score Ali vs BobWA 6-4 6-3', GROUP_ID);
+          assert.match(scoreOut, /Recorded: Alice Anderson vs Bob Barker \(6-4 6-3\)\./);
+          assert.match(scoreOut, /Alice Anderson: 3\.50 →/);
+          assert.match(scoreOut, /Bob Barker: 3\.50 →/);
+
+          // Also record a match using WA name without IDs (legacy shape) plus a player with no fullName
+          const existing = loadGroupScores(GROUP_ID);
+          existing.push({
+            id: 'm_legacy_name_only',
+            winner: 'AliceWA',
+            loser: 'CarolWA',
+            winners: ['AliceWA'],
+            losers: ['CarolWA'],
+            score: '6-2 6-2',
+            sets: [[6, 2], [6, 2]],
+            format: 'vs',
+            ratingChanges: [],
+            date: new Date(Date.now() - 60000).toISOString(),
+            chatId: GROUP_ID
+          });
+          saveGroupScores(GROUP_ID, existing);
+
+          const scoresFull = handleListScores(GROUP_ID);
+          assert.match(scoresFull, /\*Alice Anderson\* vs \*Bob Barker\*/);
+          assert.match(scoresFull, /\*Alice Anderson\* vs \*CarolWA\*/);
+
+          const filteredFull = handleListScores(GROUP_ID, 'Ali');
+          assert.match(filteredFull, /Player: Alice Anderson/);
+          assert.match(filteredFull, /\*Alice Anderson\* vs \*Bob Barker\*/);
+          assert.match(filteredFull, /\*Alice Anderson\* vs \*CarolWA\*/);
+
+          // Switching back to whatsapp dynamically changes !scores output
+          currentStyle = 'whatsapp';
+          const scoresWa = handleListScores(GROUP_ID);
+          assert.match(scoresWa, /\*AliceWA\* vs \*BobWA\*/);
+          assert.match(scoresWa, /\*AliceWA\* vs \*CarolWA\*/);
+
+          const filteredWa = handleListScores(GROUP_ID, 'Ali');
+          assert.match(filteredWa, /Player: AliceWA/);
+          assert.match(filteredWa, /\*AliceWA\* vs \*BobWA\*/);
+        } finally {
+          groupsConfig.getDisplayNameStyle = origGetDisplayNameStyle;
+          if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+          if (origGroupNamesRaw !== null && groupNamesFile) fs.writeFileSync(groupNamesFile, origGroupNamesRaw);
+          else if (groupNamesFile && fs.existsSync(groupNamesFile)) fs.unlinkSync(groupNamesFile);
+          if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+          else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+          namesStore.reload();
+          if (origRatingsRaw !== null) ratings.save(JSON.parse(origRatingsRaw));
+          else if (fs.existsSync(RATINGS_FILE)) {
+            fs.unlinkSync(RATINGS_FILE);
+            ratings.save({ players: {} });
+          }
+          resetStatsStore();
+        }
+      });
     });
   });
 });

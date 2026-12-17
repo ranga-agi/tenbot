@@ -1552,5 +1552,67 @@ describe('ratings', () => {
         ratings.load().players = ratings.loadFromDisk().players;
       }
     });
+
+    it("getAllRatings, formatRatings, and handleGetRatings respect displayNameStyle=fullname with WhatsApp fallback", () => {
+      const fs = require("node:fs");
+      const namesStore = require("../lib/names");
+      const ratings = require("../lib/ratings");
+      const groupsConfig = require("../lib/groupsConfig");
+      const { formatRatings, handleGetRatings } = require("../lib/commands/player/ratings");
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origGetDisplayNameStyle = groupsConfig.getDisplayNameStyle;
+      const groupJid = "120363000000099222@g.us";
+      let currentStyle = "fullname";
+
+      try {
+        groupsConfig.getDisplayNameStyle = (id) => (id === groupJid ? currentStyle : "whatsapp");
+        namesStore.save({
+          "111000222@lid": { name: "AliceWA", fullName: "Alice Anderson", pn: "14085550111@s.whatsapp.net", aliases: ["Ali"] },
+          "222000333@lid": { name: "BobWA", fullName: null, pn: "14085550222@s.whatsapp.net", aliases: [] }
+        });
+        namesStore.setGroupMembers(groupJid, [
+          { lid: "111000222@lid", id: "14085550111@s.whatsapp.net", name: "AliceWA" },
+          { lid: "222000333@lid", id: "14085550222@s.whatsapp.net", name: "BobWA" }
+        ]);
+        ratings.load().players = {
+          "111000222@lid": { rating: 3.90, locallyModified: false, tennisRecord: true },
+          "222000333@lid": { rating: 3.45, locallyModified: false, tennisRecord: true }
+        };
+
+        const allFull = ratings.getAllRatings(groupJid);
+        assert.deepEqual(allFull.map((p) => p.name), ["Alice Anderson", "BobWA"]);
+
+        const listFull = formatRatings(groupJid);
+        assert.match(listFull, /1\. Alice Anderson — 3\.90/);
+        assert.match(listFull, /2\. BobWA — 3\.45/);
+
+        const singleFull = handleGetRatings({ player: "Ali", chatId: groupJid });
+        assert.match(singleFull, /Alice Anderson: 3\.90/);
+
+        currentStyle = "whatsapp";
+        const allWa = ratings.getAllRatings(groupJid);
+        assert.deepEqual(allWa.map((p) => p.name), ["AliceWA", "BobWA"]);
+
+        const listWa = formatRatings(groupJid);
+        assert.match(listWa, /1\. AliceWA — 3\.90/);
+
+        const singleWa = handleGetRatings({ player: "Ali", chatId: groupJid });
+        assert.match(singleWa, /AliceWA: 3\.90/);
+      } finally {
+        groupsConfig.getDisplayNameStyle = origGetDisplayNameStyle;
+        if (namesStore.getAllGroupMemberships) namesStore.getAllGroupMemberships().delete(groupJid);
+        const fp = namesStore.getGroupFilePath(groupJid);
+        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+      }
+    });
   });
 });

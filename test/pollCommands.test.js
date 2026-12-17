@@ -451,7 +451,7 @@ describe('pollCommands', () => {
       ];
 
       const notified = await checkAndNotifyInvalidSlotVotes(mockSock, 'poll123', pollState, aggregated, {
-        messageStore: new Map([['group1@g.us:poll123', { pollCreation: true }]])
+        messageStore: new Map([['group1@g.us:poll123', { pollCreationMessage: { name: 'Poll 123', options: [] } }]])
       });
 
       assert.equal(notified, true);
@@ -3498,11 +3498,11 @@ describe('pollCommands', () => {
         assert.equal(pollState.slotLimit, 8);
         assert.equal(pollState.releasedCourts.length, 0);
 
-        const failQuoteMsg = messagesSent.find(m => m.msg.text && m.msg.text.includes('voter9') || (m.opts?.quoted?.key?.id === 'voteMsg9'));
+        const failQuoteMsg = messagesSent.find(m => m.msg.text && m.msg.text.includes('Your vote will not be considered'));
         assert.ok(failQuoteMsg, 'Failure message quoting voter 9 sent to group');
         assert.match(failQuoteMsg.msg.text, /all \*8 voting slots\* are filled/);
         assert.match(failQuoteMsg.msg.text, /Your vote will not be considered/);
-        assert.equal(failQuoteMsg.opts?.quoted?.key?.id, 'voteMsg9');
+        assert.equal(failQuoteMsg.opts?.quoted, undefined, 'Must not attach quoted without a valid message payload');
       } finally {
         scvcc.bookCourt = originalBookCourt;
         scvcc.checkCourtAvailability = originalCheckAvail;
