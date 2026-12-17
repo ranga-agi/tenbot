@@ -612,9 +612,11 @@ describe('Multi-group names isolation and persisted group metadata', () => {
       assert.equal(ratings.load().players['sam_g2@lid'].rating, 4.2);
 
       // !ratings and get_ratings tool for Bob/Sam in Group 1 must NOT leak Group 2 players' ratings (4.20 / 4.40)
-      const ratingsListG1 = await handlePlayerCommand(adminSock, '!ratings', group1Jid, 'Pramod', 'p1@lid');
+      const ratingsListG1 = await handlePlayerCommand(adminSock, '!ratings --text', group1Jid, 'Pramod', 'p1@lid');
       assert.doesNotMatch(ratingsListG1, /4\.20/);
       assert.doesNotMatch(ratingsListG1, /4\.40/);
+      const ratingsCardG1 = await handlePlayerCommand(adminSock, '!ratings', group1Jid, 'Pramod', 'p1@lid');
+      assert.ok(ratingsCardG1 && Buffer.isBuffer(ratingsCardG1.image));
       const ratingsSamG1 = await executePlayerTool(adminSock, 'get_ratings', { player: 'Sam' }, 'Pramod', 'p1@lid', group1Jid);
       assert.doesNotMatch(ratingsSamG1, /4\.20/);
       const ratingsBobG1 = await executePlayerTool(adminSock, 'get_ratings', { player: 'Bob' }, 'Pramod', 'p1@lid', group1Jid);

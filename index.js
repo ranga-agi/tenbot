@@ -1143,7 +1143,14 @@ async function handleEditedMessage(sock, msg, editDetails, groupName, msgStore =
 
   const reply = await getResponse(sock, text, targetJid, sender, syntheticMsg);
   if (reply) {
-    if (typeof reply === 'object' && (reply.image || reply.video || reply.document)) {
+    if (typeof reply === 'object' && Array.isArray(reply.images) && reply.images.length > 0) {
+      const captionText = reply.caption || reply.text || '';
+      console.log(`[${groupName}] tenbot: [Media x${reply.images.length}] ${captionText}`);
+      for (let i = 0; i < reply.images.length; i++) {
+        const payload = { image: reply.images[i], ...(i === 0 && reply.caption ? { caption: reply.caption } : {}) };
+        await sendMessageAndRecord(sock, targetJid, payload);
+      }
+    } else if (typeof reply === 'object' && (reply.image || reply.video || reply.document)) {
       const captionText = reply.caption || reply.text || '';
       console.log(`[${groupName}] tenbot: [Media] ${captionText}`);
       await sendMessageAndRecord(sock, targetJid, reply);
@@ -1180,7 +1187,14 @@ async function handleMessage(sock, msg, groupName) {
 
   const reply = await getResponse(sock, text.trim(), remoteJid, sender, msg);
   if (reply) {
-    if (typeof reply === 'object' && (reply.image || reply.video || reply.document)) {
+    if (typeof reply === 'object' && Array.isArray(reply.images) && reply.images.length > 0) {
+      const captionText = reply.caption || reply.text || '';
+      console.log(`[${groupName}] tenbot: [Media x${reply.images.length}] ${captionText}`);
+      for (let i = 0; i < reply.images.length; i++) {
+        const payload = { image: reply.images[i], ...(i === 0 && reply.caption ? { caption: reply.caption } : {}) };
+        await sendMessageAndRecord(sock, remoteJid, payload);
+      }
+    } else if (typeof reply === 'object' && (reply.image || reply.video || reply.document)) {
       const captionText = reply.caption || reply.text || '';
       console.log(`[${groupName}] tenbot: [Media] ${captionText}`);
       await sendMessageAndRecord(sock, remoteJid, reply);
