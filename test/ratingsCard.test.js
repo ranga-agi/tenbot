@@ -219,6 +219,8 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.match(res.svg, /CLUB DISTRIBUTION SPECTRUM/);
     assert.match(res.svg, /O&apos;Connor &amp; Co/);
     assert.match(res.svg, /data:image\/png;base64,/);
+    assert.match(res.svg, /CLUB MEDIAN &amp; SPREAD/);
+    assert.doesNotMatch(res.svg, /TR SYNC|TENNISRECORD|TennisRecord|Local Rating|SOURCE/);
   });
 
   it('renders Concept 2 2-column Ticker Grid for 16–24 players', async () => {
@@ -234,6 +236,8 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.ok(isPngBuffer(res.image));
     assert.match(res.svg, /POWER TIER GRID/);
     assert.match(res.svg, /18 Rated Players/);
+    assert.match(res.svg, /Median \d\.\d{2}/);
+    assert.doesNotMatch(res.svg, /TR SYNC|TENNISRECORD|TennisRecord|Local Rating|● TR|○ Local/);
   });
 
   it('renders Concept 3-col Matrix + 6-bucket Histogram for 25–48 players', async () => {
@@ -250,6 +254,8 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.match(res.svg, /NTRP DISTRIBUTION HISTOGRAM \(40 PLAYERS\)/);
     assert.match(res.svg, /40-PLAYER COMPACT VIEW/);
     assert.match(res.svg, /&lt;3\.0/);
+    assert.match(res.svg, /MEDIAN NTRP/);
+    assert.doesNotMatch(res.svg, /TR SYNC|TENNISRECORD|TennisRecord|Local Rating|● TR|○ Local/);
   });
 
   it('auto-paginates cleanly across multiple PNGs when >48 players exist', async () => {
@@ -352,6 +358,8 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.match(aliceRes.svg, /BALANCED DOUBLES WINDOW/);
     assert.match(aliceRes.svg, /Within Tenbot ±0\.49 pair gap rule/);
     assert.match(aliceRes.svg, /#1 OF 12/);
+    assert.match(aliceRes.svg, /3 scored matches • Avg/);
+    assert.doesNotMatch(aliceRes.svg, /TR SYNC|TENNISRECORD|TennisRecord|Local Rating|Source:/);
 
     // Player with 0 matches renders empty-state trajectory gracefully
     const quietName = namesStore.getName(quietLid);
