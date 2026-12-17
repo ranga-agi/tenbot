@@ -3055,7 +3055,8 @@ describe('pollCommands', () => {
         const context = {
           activePolls: new Map([['poll_partial_1', pollState]]),
           messageStore,
-          persistPolls: () => {}
+          persistPolls: () => {},
+          now: t0 + 1825 * 60 * 1000
         };
 
         try {
@@ -3089,6 +3090,7 @@ describe('pollCommands', () => {
           assert.equal(bookCalls.length, 0, 'Must NOT rebook immediately while vote count did not increase');
 
           // Now a 2nd player votes (1 -> 2 votes > releasedAtVotesCount 1): MUST trigger rebooking!
+          context.now = t0 + 1830 * 60 * 1000;
           await processPollVoteEvent(mockSock, { id: 'poll_partial_1', remoteJid: 'group1@g.us' }, [{
             pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter2@s.whatsapp.net' },
             vote: { selectedOptions: [makeOptHash('Player 3')] },
@@ -3293,7 +3295,7 @@ describe('pollCommands', () => {
             pollCreationMessage: { options: pollState.options.map((o) => ({ optionName: o })) }
           }]
         ]);
-        const context = { activePolls: new Map([['poll_partial_5v', pollState]]), messageStore, persistPolls: () => {} };
+        const context = { activePolls: new Map([['poll_partial_5v', pollState]]), messageStore, persistPolls: () => {}, now: t0 + 1825 * 60 * 1000 };
 
         try {
           // Warn at 70% - 30m and cancel Court 2 at 70% with 5 leftover votes
@@ -3313,6 +3315,7 @@ describe('pollCommands', () => {
           assert.equal(bookCalls.length, 0, 'Must NOT rebook while total votes stays at 5');
 
           // 6th voter joins (5 -> 6 > releasedAtVotesCount 5): MUST trigger rebooking of Court 2
+          context.now = t0 + 1830 * 60 * 1000;
           await processPollVoteEvent(mockSock, { id: 'poll_partial_5v', remoteJid: 'group1@g.us' }, [{
             pollUpdateMessageKey: { remoteJid: 'group1@g.us', participant: 'voter6@s.whatsapp.net' },
             vote: { selectedOptions: [makeOptHash('Player 7')] },
@@ -3568,7 +3571,8 @@ describe('pollCommands', () => {
       const context = {
         messageStore,
         activePolls: new Map([['poll_e2e_rebook', pollState]]),
-        persistPolls: () => {}
+        persistPolls: () => {},
+        now: t0 + 1825 * 60 * 1000
       };
 
       try {

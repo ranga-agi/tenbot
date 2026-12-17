@@ -701,6 +701,47 @@ describe('lineupCommands', () => {
         ratings.ensureRated = origEnsureRated;
       }
     });
+
+    it('keeps active status when posting a manual lineup for a poll with open spots (8/12)', async () => {
+      const targetPoll = {
+        remoteJid: 'test_chat@g.us',
+        when: 'Tomorrow 7:00pm',
+        size: 12,
+        status: 'active',
+        lineupGeneration: 'fallback',
+        lastPlayers: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'],
+        lastSchedule: null
+      };
+      const ctx = {
+        activePolls: new Map([['poll_12_open', targetPoll]]),
+        persistPolls: () => {},
+        messageStore: new Map()
+      };
+      const partialLineup = {
+        type: 'doubles',
+        time: '7:00pm',
+        players: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'],
+        sets: [{
+          set: 1,
+          courts: [
+            { court: 1, teamA: ['P1', 'P2'], teamB: ['P3', 'P4'] },
+            { court: 2, teamA: ['P5', 'P6'], teamB: ['P7', 'P8'] }
+          ]
+        }]
+      };
+      await handleManualLineup(
+        { user: { id: 'bot@s.whatsapp.net' }, sendMessage: async () => ({ key: { id: 'r1' } }) },
+        'test_chat@g.us',
+        'P1',
+        partialLineup,
+        { key: { remoteJid: 'test_chat@g.us', id: 'msg_12_open' } },
+        '7pm\nCourt 1: P1 & P2 vs P3 & P4\nCourt 2: P5 & P6 vs P7 & P8',
+        ctx
+      );
+      assert.equal(targetPoll.status, 'active');
+      assert.equal(targetPoll.manualLineupPosted, true);
+      assert.equal(targetPoll.lastSchedule, partialLineup);
+    });
   });
 
   describe('executeLineupTool', () => {
