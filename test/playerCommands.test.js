@@ -233,6 +233,17 @@ describe('playerCommands', () => {
       assert.match(res, /Alice & Sara vs Bob/);
     });
 
+    it('should record multiple period-separated scores while preserving vs., initials, and numbered prefixes', () => {
+      const res = handleScoreCommand('!score Mike vs. John 6-4 6-2. Alice v. Bob 6-3 7-5.');
+      assert.match(res, /Recorded 2 match scores/);
+      assert.match(res, /1\. Mike vs John \(6-4 6-2\)/);
+      assert.match(res, /2\. Alice vs Bob \(6-3 7-5\)/);
+
+      const badRes = handleScoreCommand('!score Mike vs John 6-4. Alice won against Bob');
+      assert.match(badRes, /Couldn\'t parse entry #2/);
+      assert.match(badRes, /No scores were recorded/);
+    });
+
     it('should parse "!score A/B vs C/D : 6-2" and resolve players cleanly without leaking punctuation', () => {
       const fs = require('node:fs');
       const path = require('node:path');
@@ -315,6 +326,33 @@ describe('playerCommands', () => {
       assert.deepEqual(
         splitScoreCommandEntries('  1) Roger vs Rafa 6-4 6-4  \n  Round 2: \n  Novak vs Andy 7-5 6-3 '),
         ['Roger vs Rafa 6-4 6-4', 'Novak vs Andy 7-5 6-3']
+      );
+    });
+
+    it('should split entries on periods while preserving abbreviations, initials, numbered prefixes, and JIDs', () => {
+      assert.deepEqual(
+        splitScoreCommandEntries('Mike vs John 6-4. Alice vs Bob 6-3 6-2.'),
+        ['Mike vs John 6-4', 'Alice vs Bob 6-3 6-2']
+      );
+
+      assert.deepEqual(
+        splitScoreCommandEntries('Mike vs. John 6-4. Alice v. Bob 6-3. Carol def. Dave 6-2. Eve d. Frank 6-1'),
+        ['Mike vs. John 6-4', 'Alice v. Bob 6-3', 'Carol def. Dave 6-2', 'Eve d. Frank 6-1']
+      );
+
+      assert.deepEqual(
+        splitScoreCommandEntries('1. Mike P. vs John K. (6-4, 7-5). 2. Dr. Alice vs Mr. Bob 7-6(4). 3. A.J. vs B.K. 6-6 (10-7 tiebreaker)'),
+        ['Mike P. vs John K. (6-4, 7-5)', 'Dr. Alice vs Mr. Bob 7-6(4)', 'A.J. vs B.K. 6-6 (10-7 tiebreaker)']
+      );
+
+      assert.deepEqual(
+        splitScoreCommandEntries('Court 1. Mike vs John 6-4.Alice vs Bob 6-3; Charlie vs Dave 6-2'),
+        ['Mike vs John 6-4', 'Alice vs Bob 6-3', 'Charlie vs Dave 6-2']
+      );
+
+      assert.deepEqual(
+        splitScoreCommandEntries('Set 1. Mike vs John 6-4. 123@s.whatsapp.net vs 456@s.whatsapp.net 6-3'),
+        ['Mike vs John 6-4', '123@s.whatsapp.net vs 456@s.whatsapp.net 6-3']
       );
     });
   });
