@@ -8,8 +8,12 @@ const {
   sendPollReminder,
   handlePollCommand,
   executePollTool,
-  parseTriggerReminderArgs
+  parseTriggerReminderArgs,
+  checkCourtReleasesForPoll,
+  computeCourtReleaseSchedule,
+  getPrebookedCourtsForPoll
 } = require('../lib/commands/poll');
+const scvcc = require('../lib/scvcc');
 
 const namesStore = require('../lib/names');
 
@@ -542,6 +546,118 @@ describe('Poll Reminder Format & @Mentions', () => {
       assert.match(r3, /Reminder triggered/i);
       assert.equal(sentMessages.length, 1);
       assert.equal(sentMessages[0].opts.quoted.key.id, 'poll_b_9pm');
+    });
+
+    it('updates booked court count in reminders after auto-cancelling extra courts (12 slots, 4 votes, 2 of 3 courts cancelled -> 1 court booked)', async () => {
+      const chatId = '120363000000000099@g.us';
+      const origCancel = scvcc.cancelCourtReservation;
+      scvcc.cancelCourtReservation = async () => ({ success: true, message: 'Cancelled' });
+
+      try {
+        const playAtMs = new Date('2026-12-24T19:00:00-08:00').getTime(); // Thursday 7pm
+        const createdAtMs = playAtMs - 48 * 3600 * 1000;
+        const voteBuffer = new Map([
+          ['p1@s.whatsapp.net', { senderName: 'Player 1', selectedOptions: [hashOpt('Player 1')], ts: createdAtMs + 1000, arrIdx: 0 }],
+          ['p2@s.whatsapp.net', { senderName: 'Player 2', selectedOptions: [hashOpt('Player 2')], ts: createdAtMs + 2000, arrIdx: 1 }],
+          ['p3@s.whatsapp.net', { senderName: 'Player 3', selectedOptions: [hashOpt('Player 3')], ts: createdAtMs + 3000, arrIdx: 2 }],
+          ['p4@s.whatsapp.net', { senderName: 'Player 4', selectedOptions: [hashOpt('Player 4')], ts: createdAtMs + 4000, arrIdx: 3 }]
+        ]);
+
+        const options = [...Array.from({ length: 12 }, (_, i) => `Player ${i + 1}`), 'No'];
+        const pollState = {
+          remoteJid: chatId,
+          name: '🎾 Thursday 7pm\n\n✅ Court 1, Court 2, Court 3',
+          when: 'Thursday 7pm',
+          size: 12,
+          type: 'fixed',
+          status: 'active',
+          createdAt: new Date(createdAtMs).toISOString(),
+          playAt: new Date(playAtMs).toISOString(),
+          options,
+          prebookedCourts: [
+            { court: 'Court 1', player: 'Alice' },
+            { court: 'Court 2', player: 'Bob' },
+            { court: 'Court 3', player: 'Charlie' }
+          ],
+          advanceBookedCourts: [
+            { court: 'Court 1', reservationId: 'r1' },
+            { court: 'Court 2', reservationId: 'r2' },
+            { court: 'Court 3', reservationId: 'r3' }
+          ],
+          releasedCourts: [],
+          courtReleaseWarningsSent: [],
+          courtReleasesDone: [],
+          voteBuffer
+        };
+
+        const sent = [];
+        const sock = {
+          user: { id: 'tenbot@s.whatsapp.net' },
+          sendMessage: async (jid, content, opts) => {
+            sent.push({ jid, content, opts });
+            return { key: { id: `m_${sent.length}` } };
+          }
+        };
+        const ctx = {
+          activePolls: new Map([['poll_rel_rem', pollState]]),
+          messageStore: new Map([[ `${chatId}:poll_rel_rem`, { pollCreationMessage: { name: pollState.name, options: options.map((o) => ({ optionName: o })) } } ]]),
+          persistPolls: () => {}
+        };
+
+        // Trigger checkpoints to cancel the 2 extra courts (Court 3 and Court 2), leaving Court 1
+        const relSched = computeCourtReleaseSchedule(pollState, { createdAtMs, playAtMs, chatId });
+        for (const cp of relSched.checkpoints) {
+          await checkCourtReleasesForPoll(sock, 'poll_rel_rem', pollState, ctx, cp.checkpointTime + 1000);
+        }
+        assert.equal(pollState.prebookedCourts.length, 1);
+        assert.equal(pollState.releasedCourts.length, 2);
+        const remaining = await getPrebookedCourtsForPoll(pollState, chatId);
+        assert.deepEqual(remaining.map((c) => c.court), ['Court 1']);
+
+        // Send 4-hour reminder: must report 1 court booked, NOT 3 courts booked
+        sent.length = 0;
+        const fourHoursBeforeMs = playAtMs - 4 * 3600 * 1000;
+        await sendPollReminder(sock, 'poll_rel_rem', pollState, false, ctx, fourHoursBeforeMs);
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].content.text, /4 Hours Until Court Time!.*Thursday 7pm.*\(1 court booked\)/);
+        assert.doesNotMatch(sent[0].content.text, /3 courts booked/);
+      } finally {
+        scvcc.cancelCourtReservation = origCancel;
+      }
+    });
+
+    it('excludes releasedCourts even when pollState.name still lists original ✅ courts', async () => {
+      const chatId = '120363000000000098@g.us';
+      const playAtMs = new Date('2026-12-24T19:00:00-08:00').getTime();
+      const stalePoll = {
+        remoteJid: chatId,
+        name: '🎾 Thursday 7pm\n\n✅ Court 1 (7pm), Court 2 (7pm), Court 3 (7pm)',
+        when: 'Thursday 7pm',
+        size: 12,
+        type: 'fixed',
+        status: 'active',
+        playAt: new Date(playAtMs).toISOString(),
+        options: [...Array.from({ length: 12 }, (_, i) => `Player ${i + 1}`), 'No'],
+        prebookedCourts: [{ court: 'Court 1', player: 'Alice' }],
+        releasedCourts: [{ court: 'Court 2' }, { court: 'Court 3' }],
+        voteBuffer: new Map()
+      };
+
+      const courts = await getPrebookedCourtsForPoll(stalePoll, chatId);
+      assert.deepEqual(courts.map((c) => c.court), ['Court 1']);
+
+      const sent = [];
+      const sock = {
+        user: { id: 'tenbot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => {
+          sent.push({ jid, content });
+          return { key: { id: `s_${sent.length}` } };
+        }
+      };
+      await sendPollReminder(sock, 'poll_stale_name', stalePoll, false, { activePolls: new Map([['poll_stale_name', stalePoll]]), messageStore: new Map(), persistPolls: () => {} }, playAtMs - 4 * 3600 * 1000);
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].content.text, /\(1 court booked\)/);
+      assert.doesNotMatch(sent[0].content.text, /3 courts booked/);
     });
   });
 });

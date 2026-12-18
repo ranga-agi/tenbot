@@ -325,7 +325,8 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
       assert.ok(isValidPng(sent[0].content.image));
       assert.match(sent[0].content.caption, /📅 Saturday 8 AM/);
       assert.match(sent[0].content.caption, /Ball Duty:/);
-      assert.match(sent[0].content.caption, /!matchups --text/);
+      assert.doesNotMatch(sent[0].content.caption, /!matchups --text/);
+      assert.equal(sent[0].content.caption.split('\n').length, 2);
 
       const txtRes = await sendMatchupsAnnouncement(mockSock, chatId, schedule, { headerText: 'Saturday 8 AM', textOnly: true });
       assert.equal(txtRes.mode, 'text');
@@ -336,6 +337,20 @@ describe('matchupsCard, Infographic Dispatch & !ballduty', () => {
 
       const cap = formatMatchupsCaption(schedule, { headerText: 'Saturday 8 AM' });
       assert.match(cap, /Ball Duty:/);
+      assert.equal(cap.split('\n').length, 2);
+
+      const leadCap = formatMatchupsCaption(schedule, {
+        headerText: 'Thu, Dec 17 at 8:00 PM',
+        captionTitle: '⏰ *Match Reminder!* (30 mins to go)'
+      });
+      assert.equal(leadCap.split('\n').length, 2);
+      assert.match(leadCap, /^⏰ \*Match Reminder!\* \(30 mins to go\) • 📅 Thu, Dec 17 at 8:00 PM\n🟡 \*Ball Duty:\*/);
+
+      const noDutyCap = formatMatchupsCaption({ sets: [{ set: 1, courts: [] }] }, {
+        headerText: 'Thu, Dec 17 at 8:00 PM',
+        captionTitle: '⏰ *Match Reminder!* (30 mins to go)'
+      });
+      assert.equal(noDutyCap, '⏰ *Match Reminder!* (30 mins to go) • 📅 Thu, Dec 17 at 8:00 PM');
     });
   });
 

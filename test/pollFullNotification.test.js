@@ -1182,7 +1182,7 @@ describe('Poll Full Group Notifications', () => {
       assert.equal(pollState.lineupReminderSent, true);
       const infographicMsgs = sent.slice(sentBeforeLead).filter((m) => Buffer.isBuffer(m.content?.image));
       assert.equal(infographicMsgs.length, 1, 'Should post preserved manual lineup infographic at T-30m');
-      assert.match(infographicMsgs[0].content.caption, /Matchups & Ball Duty attached/);
+      assert.match(infographicMsgs[0].content.caption, /Match Reminder!/);
       assert.deepEqual(pollState.lastSchedule.sets[0].courts[0].teamA, ['Alice', 'Bob']);
       assert.deepEqual(pollState.lastSchedule.sets[0].courts[0].teamB, ['Charlie', 'Dave']);
       assert.deepEqual(pollState.lastSchedule.sets[0].courts[1].teamA, ['Eve', 'Frank']);
