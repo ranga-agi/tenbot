@@ -69,7 +69,8 @@ const {
   getCourtPreferenceRank,
   sortCourtsByPreference,
   handleStopPoll,
-  handleResumePoll
+  handleResumePoll,
+  formatSimulationPollSummary
 } = require('../lib/commands/poll');
 const { sanitizeActivePolls } = require('../lib/pollStore');
 const { extractCommonFlags } = require('../lib/recurringPolls');
@@ -9819,6 +9820,128 @@ describe('pollCommands', () => {
       assert.equal(res2.sendFailed, true);
       assert.equal(activePolls.size, 0);
       assert.equal(persisted, false);
+    });
+  });
+
+  describe("Minimum Courts to Keep (minCourtsToKeep) in poll creation, simulation & !modifyinstance", () => {
+    it("parsePollCreationText parses --min-keep-courts, --no-min-keep-courts, --default-min-keep-courts, NL phrase, and invalid value", () => {
+      const p2 = parsePollCreationText("!poll 8 tomorrow 7pm --min-keep-courts=2");
+      assert.equal(p2.minCourtsToKeep, 2);
+      assert.equal(p2.size, 8);
+
+      const pOff = parsePollCreationText("!poll 8 tomorrow 7pm --no-min-keep-courts");
+      assert.equal(pOff.minCourtsToKeep, 0);
+
+      const pDef = parsePollCreationText("!poll 8 tomorrow 7pm --default-min-keep-courts");
+      assert.equal(pDef.minCourtsToKeep, null);
+
+      const pNl = parsePollCreationText("!poll 8 tomorrow 7pm keep at least 1 court");
+      assert.equal(pNl.minCourtsToKeep, 1);
+      assert.equal(pNl.size, 8);
+
+      const pInvalid = parsePollCreationText("!poll 8 tomorrow 7pm --min-keep-courts=25");
+      assert.equal(pInvalid.minCourtsToKeepInvalid, "25");
+    });
+
+    it("createMatchPoll persists explicit minCourtsToKeep, rejects invalid, and formatSimulationPollSummary renders it", async () => {
+      const activePolls = new Map();
+      const context = {
+        activePolls,
+        latestPollIdByChat: new Map(),
+        messageStore: new Map(),
+        persistPolls: () => {}
+      };
+      const mockSock = {
+        user: { id: "tenbot@s.whatsapp.net" },
+        sendMessage: async (jid, content) => ({
+          key: { id: "poll_mkc_create", remoteJid: jid },
+          message: content
+        })
+      };
+
+      const invalidRes = await handleDirectPollCreation(
+        mockSock,
+        "group1@g.us",
+        "Alice",
+        null,
+        parsePollCreationText("!poll 8 tomorrow 7pm --min-keep-courts=25"),
+        {},
+        context
+      );
+      assert.match(invalidRes, /0 and 20/);
+
+      const res = await createMatchPoll(
+        mockSock, "group1@g.us", 8, "Tomorrow 7pm", "tomorrow", "7pm",
+        "Alice", "alice@s.whatsapp.net", false, null, false, false, false, false, false, false,
+        null, null, null, null, null, null, null, context, { minCourtsToKeep: 2 }
+      );
+      assert.equal(res.err, null);
+      assert.equal(activePolls.get("poll_mkc_create").minCourtsToKeep, 2);
+
+      const simSummary2 = formatSimulationPollSummary(
+        { size: 8, votingSpotsCount: 8, totalCourtsCount: 2, checkCourts: true, minCourtsToKeep: 2 },
+        { displayWhen: "Tomorrow 7pm" }
+      );
+      assert.match(simSummary2, /🛡️ \*Min Courts to Keep:\* 2 courts/);
+
+      const simSummary0 = formatSimulationPollSummary(
+        { size: 8, votingSpotsCount: 8, totalCourtsCount: 2, checkCourts: false, minCourtsToKeep: 0, hasExplicitMinCourtsToKeep: true },
+        { displayWhen: "Tomorrow 7pm" }
+      );
+      assert.match(simSummary0, /🛡️ \*Min Courts to Keep:\* 0 \(Off\)/);
+    });
+
+    it("parseModifyInstanceCommand & handleModifyPollInstance update minCourtsToKeep in-place, clear partial warning, reset default, and reject invalid", async () => {
+      assert.equal(parseModifyInstanceCommand("!modifyinstance poll_1 --min-keep-courts=2").updates.minCourtsToKeep, 2);
+      assert.equal(parseModifyInstanceCommand("!modifyinstance poll_1 --no-min-keep-courts").updates.minCourtsToKeep, 0);
+      assert.equal(parseModifyInstanceCommand("!modifyinstance poll_1 --default-min-keep-courts").updates.minCourtsToKeep, null);
+      assert.equal(parseModifyInstanceCommand("!modifyinstance poll_1 --min-keep-courts=25").updates.minCourtsToKeepInvalid, "25");
+
+      let sentMsgs = [];
+      const mockSock = {
+        user: { id: "tenbot@s.whatsapp.net" },
+        groupMetadata: async () => ({
+          participants: [{ id: "admin@s.whatsapp.net", admin: "admin" }]
+        }),
+        sendMessage: async (jid, payload) => {
+          sentMsgs.push({ jid, payload });
+          return { key: { id: `m_${sentMsgs.length}`, remoteJid: jid } };
+        }
+      };
+      const pollState = {
+        remoteJid: "120363403838804497@g.us",
+        when: "Tomorrow 7pm",
+        size: 8,
+        type: "fixed",
+        status: "active",
+        creator: { name: "Admin", jid: "admin@s.whatsapp.net" },
+        prebookedCourts: [{ court: "Court 1" }, { court: "Court 2" }],
+        courtReleaseWarningsSent: [70],
+        courtReleasesDone: [],
+        partialCourtReleasePending: { milestone: 70, court: "Court 2", expiresAt: Date.now() + 60000 },
+        voteBuffer: new Map()
+      };
+      const context = {
+        activePolls: new Map([["poll_mod_mkc", pollState]]),
+        recurringPolls: new Map(),
+        messageStore: new Map(),
+        latestPollIdByChat: new Map([["120363403838804497@g.us", "poll_mod_mkc"]]),
+        persistPolls: () => {}
+      };
+
+      const badRes = await handleModifyPollInstance(mockSock, "120363403838804497@g.us", "Admin", "admin@s.whatsapp.net", "poll_mod_mkc", { minCourtsToKeepInvalid: "25" }, context);
+      assert.match(badRes, /0 and 20/);
+
+      const updRes = await handleModifyPollInstance(mockSock, "120363403838804497@g.us", "Admin", "admin@s.whatsapp.net", "poll_mod_mkc", { minCourtsToKeep: 2 }, context);
+      assert.match(updRes, /Min courts to keep: \*2 courts\*/);
+      assert.equal(pollState.minCourtsToKeep, 2);
+      assert.equal(pollState.partialCourtReleasePending, null);
+      assert.equal(pollState.courtReleaseWarningsSent.includes(70), false);
+      assert.equal(sentMsgs.length, 0, "Updating minCourtsToKeep in-place should not delete/recreate WhatsApp poll");
+
+      const defRes = await handleModifyPollInstance(mockSock, "120363403838804497@g.us", "Admin", "admin@s.whatsapp.net", "poll_mod_mkc", { minCourtsToKeep: "default" }, context);
+      assert.match(defRes, /Min courts to keep: \*Default/i);
+      assert.equal(pollState.minCourtsToKeep, undefined);
     });
   });
 });

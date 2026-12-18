@@ -70,6 +70,11 @@ const {
   normalizeMinPlayersToKeepCourt,
   formatMinPlayersToKeepCourtLabel,
   getMinPlayersToKeepCourt,
+  DEFAULT_MIN_COURTS_TO_KEEP,
+  parseMinCourtsToKeep,
+  normalizeMinCourtsToKeep,
+  formatMinCourtsToKeepLabel,
+  getMinCourtsToKeep,
   DEFAULT_RATING_PROVIDER,
   VALID_RATING_PROVIDERS,
   parseRatingProvider,
@@ -1329,6 +1334,96 @@ describe('groupsConfig', () => {
           const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'ProviderGroupA', ratingProvider: 'default' }, superJid, 'dm@s.whatsapp.net');
           assert.match(toolRes, /\*Rating Provider:\* TennisRecord/);
           assert.equal(loadRawConfig().groups[groupA].ratingProvider, undefined);
+        }
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('minCourtsToKeep per-group configuration', () => {
+    it('defaults to 0, validates 0-20 / off / default, supports inheritance, override to 0, reset, and formatting', async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000055551@g.us';
+        const groupB = '120363000000055552@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(DEFAULT_MIN_COURTS_TO_KEEP, 0);
+        assert.equal(getGroupConfig().minCourtsToKeep, 0);
+        assert.equal(getMinCourtsToKeep(null), 0);
+        assert.equal(parseMinCourtsToKeep(0), 0);
+        assert.equal(parseMinCourtsToKeep('off'), 0);
+        assert.equal(parseMinCourtsToKeep('none'), 0);
+        assert.equal(parseMinCourtsToKeep(false), 0);
+        assert.equal(parseMinCourtsToKeep('2'), 2);
+        assert.equal(parseMinCourtsToKeep('2 courts'), 2);
+        assert.equal(parseMinCourtsToKeep(20), 20);
+        assert.equal(parseMinCourtsToKeep('default'), null);
+        assert.equal(parseMinCourtsToKeep('reset'), null);
+        assert.equal(parseMinCourtsToKeep(null), null);
+        assert.equal(parseMinCourtsToKeep(-1), undefined);
+        assert.equal(parseMinCourtsToKeep(21), undefined);
+        assert.equal(parseMinCourtsToKeep(1.5), undefined);
+        assert.equal(parseMinCourtsToKeep('abc'), undefined);
+        assert.equal(normalizeMinCourtsToKeep('abc', 1), 1);
+        assert.equal(formatMinCourtsToKeepLabel(0), '0 (Off / Default)');
+        assert.equal(formatMinCourtsToKeepLabel(1), '1 court');
+        assert.equal(formatMinCourtsToKeepLabel(2), '2 courts');
+
+        const addedA = addGroup(groupA, {
+          name: 'FloorGroupA',
+          minKeepCourts: '2'
+        });
+        assert.equal(addedA.minCourtsToKeep, 2);
+        assert.equal(addedA.minKeepCourts, undefined);
+        assert.equal(getMinCourtsToKeep(groupA), 2);
+        assert.equal(getGroupConfig(groupA).minCourtsToKeep, 2);
+
+        const addedB = addGroup(groupB, { name: 'FloorGroupB' });
+        assert.equal(addedB.minCourtsToKeep, undefined);
+        assert.equal(getMinCourtsToKeep(groupB), 0);
+
+        assert.throws(() => addGroup('120363000000055553@g.us', { name: 'BadFloor', minCourtsToKeep: 25 }), /Invalid minimum courts to keep/);
+        assert.throws(() => updateGroupConfig(groupA, { minCourtsToKeep: -1 }), /Invalid minimum courts to keep/);
+
+        assert.match(formatGroupConfig(groupA), /\*Min Courts To Keep:\* 2 courts/);
+        assert.match(formatGroupConfig(groupB), /\*Min Courts To Keep:\* 0 \(Off \/ Default\)/);
+        assert.match(formatAllGroupsConfig(), /• Min Courts To Keep: 0 \(Off \/ Default\)/);
+
+        // Global default inheritance & explicit 0 override
+        const cfg = loadRawConfig();
+        cfg.defaults.minCourtsToKeep = 1;
+        saveRawConfig(cfg);
+        assert.equal(getMinCourtsToKeep(null), 1);
+        assert.equal(getMinCourtsToKeep(groupB), 1);
+        assert.equal(getMinCourtsToKeep(groupA), 2);
+
+        updateGroupConfig(groupA, { minCourtsToKeep: 'off' });
+        assert.equal(getMinCourtsToKeep(groupA), 0);
+        assert.equal(loadRawConfig().groups[groupA].minCourtsToKeep, 0);
+
+        updateGroupConfig(groupA, { minCourtsToKeep: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].minCourtsToKeep, undefined);
+        assert.equal(getMinCourtsToKeep(groupA), 1);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig FloorGroupA minCourtsToKeep=3', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Min Courts To Keep:\* 3 courts/);
+          assert.equal(getMinCourtsToKeep(groupA), 3);
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'FloorGroupA', minCourtsToKeep: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Min Courts To Keep:\* 1 court/);
+          assert.equal(loadRawConfig().groups[groupA].minCourtsToKeep, undefined);
         }
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');

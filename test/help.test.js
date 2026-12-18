@@ -453,6 +453,37 @@ describe('help', () => {
       const superAdminHelp = helpText('superadmin', { isGroup: false, isDM: true, isAdmin: true, isSuperAdmin: true });
       assert.match(superAdminHelp, /ratingProvider="thetennisdesk"\|"tennisrecord"\|"none"\|"default"/);
       assert.match(superAdminHelp, /!setgroupconfig Bot-testing ratingProvider=tennisrecord/);
+      assert.match(superAdminHelp, /minCourtsToKeep=<N\|"off"\|"default">/);
+    });
+
+    it('scopes !minkeepcourts and --min-keep-courts options by courtBookingEnabled, admin, and DM status', () => {
+      const fullOverview = helpText(null, { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false, courtBookingEnabled: true });
+      assert.match(fullOverview, /!minkeepcourts \[id\/time\/all\] <N\|off\|default>/);
+
+      const memberOverview = helpText(null, { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false, courtBookingEnabled: true });
+      assert.match(memberOverview, /!minkeepcourts \[id\/time\] <N\|off\|default>/);
+
+      const noCourtOverview = helpText(null, { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false, courtBookingEnabled: false });
+      assert.equal(noCourtOverview.includes('!minkeepcourts'), false);
+      assert.match(helpText('minkeepcourts', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: false }), /Unknown command/);
+
+      const aliasHelp = helpText('keepmincourts', { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false, courtBookingEnabled: true });
+      assert.match(aliasHelp, /Minimum Courts to Keep \(!minkeepcourts\)/);
+      assert.equal(aliasHelp.includes('--group='), false);
+      assert.match(aliasHelp, /!minkeepcourts all 1/);
+
+      const memberTopicHelp = helpText('minkeepcourts', { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false, courtBookingEnabled: true });
+      assert.equal(memberTopicHelp.includes('(Admin only)'), false);
+
+      const dmAdminTopicHelp = helpText('minkeepcourts', { isGroup: false, isDM: true, isAdmin: true, isSuperAdmin: false, courtBookingEnabled: true });
+      assert.match(dmAdminTopicHelp, /--group="<groupName>"/);
+
+      assert.match(helpText('poll', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: true }), /--min-keep-courts/);
+      assert.equal(helpText('poll', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: false }).includes('--min-keep-courts'), false);
+      assert.match(helpText('modifyinstance', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: true }), /--min-keep-courts/);
+      assert.equal(helpText('modifyinstance', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: false }).includes('--min-keep-courts'), false);
+      assert.match(helpText('recurringpoll', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: true }), /--min-keep-courts/);
+      assert.equal(helpText('recurringpoll', { isGroup: true, isDM: false, isAdmin: true, courtBookingEnabled: false }).includes('--min-keep-courts'), false);
     });
   });
 });

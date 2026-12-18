@@ -2726,4 +2726,170 @@ describe('recurringPolls', () => {
       assert.equal(sched.postedMatchDates.length, 0);
     });
   });
+
+  describe('recurring poll minCourtsToKeep support', () => {
+    it('extractCommonFlags & parseRecurringPollText parse --min-keep-courts, off, default, NL phrase, and invalid value', () => {
+      const f2 = extractCommonFlags('7pm mon --min-keep-courts=2');
+      assert.equal(f2.flags.minCourtsToKeep, 2);
+
+      const fOff = extractCommonFlags('7pm mon --no-min-keep-courts');
+      assert.equal(fOff.flags.minCourtsToKeep, 0);
+
+      const fDef = extractCommonFlags('7pm mon --default-min-keep-courts');
+      assert.equal(fDef.flags.minCourtsToKeep, null);
+
+      const fNl = extractCommonFlags('7pm mon keep at least 1 court');
+      assert.equal(fNl.flags.minCourtsToKeep, 1);
+
+      const fInv = extractCommonFlags('7pm mon --min-keep-courts=25');
+      assert.equal(fInv.flags.minCourtsToKeepInvalid, '25');
+
+      const parsed = parseRecurringPollText('!recurringpoll 8 for 7pm on mon-thu --min-keep-courts=2');
+      assert.equal(parsed.minCourtsToKeep, 2);
+    });
+
+    it('scheduleRecurringPoll stores & validates minCourtsToKeep and formatRecurringScheduleCard renders override and group default', async () => {
+      const origConfig = JSON.parse(JSON.stringify(groupsConfig.loadRawConfig() || {}));
+      try {
+        const groupJid = '120363402559062529@g.us';
+        const recurringPolls = new Map();
+
+        const errRes = await recurringPollsModule.scheduleRecurringPoll({
+          recurringPolls,
+          persistPolls: () => {},
+          targetChatId: groupJid,
+          sender: 'Alice',
+          senderJid: 'alice@s.whatsapp.net',
+          params: { size: 8, matchTime: '7pm', days: 'mon', minCourtsToKeep: 25 }
+        });
+        assert.match(errRes, /0 and 20/);
+
+        const cardRes = await recurringPollsModule.scheduleRecurringPoll({
+          recurringPolls,
+          persistPolls: () => {},
+          targetChatId: groupJid,
+          sender: 'Alice',
+          senderJid: 'alice@s.whatsapp.net',
+          params: { size: 8, matchTime: '7pm', days: 'mon', minCourtsToKeep: 2 }
+        });
+        const sched = [...recurringPolls.values()][0];
+        assert.equal(sched.minCourtsToKeep, 2);
+        assert.ok(cardRes.includes('• *Min Courts to Keep:* 2 courts'));
+
+        const origGetMin = groupsConfig.getMinCourtsToKeep;
+        groupsConfig.getMinCourtsToKeep = () => 1;
+        const origGetCfg = groupsConfig.getGroupConfig;
+        groupsConfig.getGroupConfig = () => ({ name: 'Group', minCourtsToKeep: 1 });
+        try {
+          const inheritedCard = recurringPollsModule.formatRecurringScheduleCard({
+            id: 'rec_grp_def',
+            remoteJid: groupJid,
+            size: 8,
+            matchTime: '7pm',
+            days: 'mon',
+            enabled: true
+          });
+          assert.ok(inheritedCard.includes('• *Min Courts to Keep:* 1 court (group default)'));
+        } finally {
+          groupsConfig.getMinCourtsToKeep = origGetMin;
+          groupsConfig.getGroupConfig = origGetCfg;
+        }
+      } finally {
+        groupsConfig.saveRawConfig(origConfig);
+      }
+    });
+
+    it('modifyRecurringPoll updates template, syncs linked activePolls, clears partialCourtReleasePending, and resets with default', async () => {
+      const groupJid = '120363402559062529@g.us';
+      const recurringPolls = new Map();
+      await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: groupJid,
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        params: { size: 8, matchTime: '7pm', days: 'mon-thu' }
+      });
+      const sched = [...recurringPolls.values()][0];
+      const linkedPoll = {
+        remoteJid: groupJid,
+        scheduleId: sched.id,
+        status: 'active',
+        prebookedCourts: [{ court: 'Court 1' }, { court: 'Court 2' }],
+        courtReleaseWarningsSent: [70],
+        courtReleasesDone: [],
+        partialCourtReleasePending: { milestone: 70, court: 'Court 2', expiresAt: Date.now() + 60000 }
+      };
+      const activePolls = new Map([['poll_linked_mkc', linkedPoll]]);
+
+      const modRes = await recurringPollsModule.modifyRecurringPoll({
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        sender: 'Alice',
+        scheduleId: sched.id,
+        updates: { minCourtsToKeep: 2 }
+      });
+      assert.ok(modRes.includes('Min Courts to Keep: *2 courts*'));
+      assert.equal(sched.minCourtsToKeep, 2);
+      assert.equal(linkedPoll.minCourtsToKeep, 2);
+      assert.equal(linkedPoll.partialCourtReleasePending, null);
+      assert.equal(linkedPoll.courtReleaseWarningsSent.includes(70), false);
+
+      const resetRes = await recurringPollsModule.modifyRecurringPoll({
+        recurringPolls,
+        activePolls,
+        persistPolls: () => {},
+        sender: 'Alice',
+        scheduleId: sched.id,
+        updates: { minCourtsToKeep: 'default' }
+      });
+      assert.ok(resetRes.includes('Min Courts to Keep: *Default'));
+      assert.equal(sched.minCourtsToKeep, undefined);
+      assert.equal(linkedPoll.minCourtsToKeep, undefined);
+    });
+
+    it('checkAndPostRecurringPolls propagates sched.minCourtsToKeep to created poll state and simulateRecurringPoll displays it', async () => {
+      const groupJid = '120363402559062529@g.us';
+      const recurringPolls = new Map();
+      const activePolls = new Map();
+      await recurringPollsModule.scheduleRecurringPoll({
+        recurringPolls,
+        persistPolls: () => {},
+        targetChatId: groupJid,
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        params: { size: 8, matchTime: '7pm', postTime: '8am', days: 'mon', lineupGeneration: 'none', minCourtsToKeep: 2 }
+      });
+      const sched = [...recurringPolls.values()][0];
+      const mockSock = {
+        user: { id: 'tenbot@s.whatsapp.net' },
+        sendMessage: async (jid, content) => ({ key: { id: 'poll_rec_mkc', remoteJid: jid }, message: content })
+      };
+      const context = { activePolls, messageStore: new Map(), latestPollIdByChat: new Map(), recurringPolls, persistPolls: () => {} };
+
+      await checkAndPostRecurringPolls({
+        sock: mockSock,
+        recurringPolls,
+        persistPolls: () => {},
+        createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context),
+        getTargetGroupJid: async () => groupJid,
+        customSanJoseParts: { year: 2026, month: 10, day: 2, weekday: 'mon', hour: 8, minute: 0 }
+      });
+      assert.equal(activePolls.get('poll_rec_mkc').minCourtsToKeep, 2);
+
+      const simOut = await recurringPollsModule.simulateRecurringPoll({
+        sock: mockSock,
+        recurringPolls,
+        scheduleId: sched.id,
+        targetDayOrDate: 'today',
+        chatId: groupJid,
+        sender: 'Alice',
+        senderJid: 'alice@s.whatsapp.net',
+        customSanJoseParts: { year: 2026, month: 10, day: 2, weekday: 'mon', hour: 7, minute: 0 },
+        createMatchPoll: (...args) => pollCommands.createMatchPoll(...args, context)
+      });
+      assert.match(simOut, /🛡️ \*Min Courts to Keep:\* 2 courts/);
+    });
+  });
 });

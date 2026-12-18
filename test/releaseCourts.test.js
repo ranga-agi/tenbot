@@ -4,12 +4,15 @@ const assert = require('node:assert/strict');
 const scvcc = require('../lib/scvcc');
 const namesStore = require('../lib/names');
 const pollCommands = require('../lib/commands/poll');
+const groupsConfig = require('../lib/groupsConfig');
 const { executeTool } = require('../lib/commands');
 const {
   parseReleaseCourtsArgs,
   handleReleasePollCourts,
   parsePauseResumeCourtCancelArgs,
   handlePauseResumeCourtCancellation,
+  parseMinKeepCourtsArgs,
+  handleMinKeepCourts,
   checkCourtReleasesForPoll,
   pollStatusText,
   handlePollCommand,
@@ -1202,6 +1205,392 @@ describe('Release Courts for Poll', () => {
       assert.equal(part1.courtReleasePaused, undefined);
       assert.equal(part2.courtReleasePaused, undefined);
       assert.equal(sundayPoll.courtReleasePaused, undefined);
+    });
+  });
+
+  describe('Minimum Courts to Keep (minCourtsToKeep & !minkeepcourts)', () => {
+    const crypto = require('crypto');
+    const testChatId = '120363403838804497@g.us';
+
+    function makeOptHash(name) {
+      return crypto.createHash('sha256').update(name).digest();
+    }
+
+    function buildMockSock(messagesSent = [], cancelledReservations = []) {
+      return {
+        user: { id: 'tenbot@s.whatsapp.net' },
+        groupMetadata: async () => ({
+          participants: [
+            { id: 'admin@s.whatsapp.net', admin: 'admin' },
+            { id: 'creator@s.whatsapp.net', admin: null },
+            { id: 'other@s.whatsapp.net', admin: null }
+          ]
+        }),
+        sendMessage: async (jid, msg) => {
+          messagesSent.push({ jid, msg });
+          return { key: { id: `msg_${messagesSent.length}`, remoteJid: jid } };
+        },
+        _cancelledReservations: cancelledReservations
+      };
+    }
+
+    beforeEach(() => {
+      scvcc.cancelCourtReservation = async (resId) => ({
+        success: true,
+        message: `Reservation #${resId} cancelled.`
+      });
+    });
+
+    describe('parseMinKeepCourtsArgs', () => {
+      it('parses count, target + count, count + target, aliases, off, default, and invalid args', () => {
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts 1'), { isAll: false, target: null, rawValue: '1' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!keepmincourts 7pm 2'), { isAll: false, target: '7pm', rawValue: '2' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!mincourtstokeep 2 7pm'), { isAll: false, target: '7pm', rawValue: '2' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!setmincourts "Monday 7pm" 1'), { isAll: false, target: 'Monday 7pm', rawValue: '1' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!mincourts rec_1 2 courts'), { isAll: false, target: 'rec_1', rawValue: '2 courts' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts off'), { isAll: false, target: null, rawValue: 'off' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts default'), { isAll: false, target: null, rawValue: 'default' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts all 1'), { isAll: true, target: null, rawValue: '1' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts --no-min-keep-courts'), { isAll: false, target: null, rawValue: 'off' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts --default-min-keep-courts'), { isAll: false, target: null, rawValue: 'default' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts 25'), { isAll: false, target: null, rawValue: '25' });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts rec_1'), { isAll: false, target: 'rec_1', rawValue: null });
+        assert.deepEqual(parseMinKeepCourtsArgs('!minkeepcourts Sunday 9am'), { isAll: false, target: 'Sunday 9am', rawValue: null });
+      });
+    });
+
+    it('protects minCourtsToKeep booked courts across 70%/80%/90%, partial-court checkpoints, and cutoff alerts', async () => {
+      const messagesSent = [];
+      const cancelledReservations = [];
+      scvcc.cancelCourtReservation = async (resId, chatId) => {
+        cancelledReservations.push({ resId, chatId });
+        return { success: true, message: `Reservation #${resId} cancelled.` };
+      };
+      const mockSock = buildMockSock(messagesSent, cancelledReservations);
+
+      const t0 = new Date('2026-10-19T08:40:00.000Z').getTime();
+      const playAt = new Date('2026-10-21T04:00:00.000Z').getTime();
+      const tCheck70 = t0 + 1820 * 60 * 1000;
+      const tCheck80 = t0 + 2080 * 60 * 1000;
+      const tCheck90 = t0 + 2340 * 60 * 1000;
+
+      // Case A: 2 booked courts, 0 votes, minCourtsToKeep=1 -> releases Court 2 at 70%, keeps Court 1 across 80% & 90%
+      const pollZeroVotes = {
+        remoteJid: testChatId,
+        when: 'Tuesday 9pm',
+        createdAt: new Date(t0).toISOString(),
+        playAt: new Date(playAt).toISOString(),
+        options: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+        size: 8,
+        type: 'fixed',
+        status: 'active',
+        minCourtsToKeep: 1,
+        creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+        voteBuffer: new Map(),
+        prebookedCourts: [
+          { court: 'Court 1', player: 'P1', reservationId: 'res-keep-1' },
+          { court: 'Court 2', player: 'P2', reservationId: 'res-keep-2' }
+        ],
+        advanceBookedCourts: [
+          { court: 'Court 1', reservationId: 'res-keep-1' },
+          { court: 'Court 2', reservationId: 'res-keep-2' }
+        ],
+        courtReleaseWarningsSent: [],
+        courtReleasesDone: [],
+        invalidSlotVotesNotified: []
+      };
+      const ctxA = {
+        activePolls: new Map([['poll_keep1_0v', pollZeroVotes]]),
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, 'poll_keep1_0v']]),
+        messageStore: new Map(),
+        persistPolls: () => {}
+      };
+
+      await checkCourtReleasesForPoll(mockSock, 'poll_keep1_0v', pollZeroVotes, ctxA, tCheck70);
+      assert.equal(pollZeroVotes.prebookedCourts.length, 1);
+      assert.equal(pollZeroVotes.prebookedCourts[0].court, 'Court 1');
+      assert.equal(cancelledReservations.length, 1);
+      assert.equal(cancelledReservations[0].resId, 'res-keep-2');
+      assert.equal(pollZeroVotes.status, 'active');
+
+      await checkCourtReleasesForPoll(mockSock, 'poll_keep1_0v', pollZeroVotes, ctxA, tCheck80);
+      await checkCourtReleasesForPoll(mockSock, 'poll_keep1_0v', pollZeroVotes, ctxA, tCheck90);
+      assert.equal(pollZeroVotes.prebookedCourts.length, 1);
+      assert.equal(cancelledReservations.length, 1);
+      assert.equal(pollZeroVotes.status, 'active');
+
+      // Case B: 2 booked courts, 5 votes, minCourtsToKeep=2 -> no partial court warning/cancellation
+      const voteBuffer5 = new Map();
+      for (let i = 1; i <= 5; i++) {
+        voteBuffer5.set(`voter${i}@s.whatsapp.net`, {
+          pollUpdateMessageKey: { remoteJid: testChatId, participant: `voter${i}@s.whatsapp.net` },
+          vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
+        });
+      }
+      const pollPartialProtected = {
+        remoteJid: testChatId,
+        when: 'Wed 9pm',
+        createdAt: new Date(t0).toISOString(),
+        playAt: new Date(playAt).toISOString(),
+        options: Array.from({ length: 8 }, (_, i) => `Player ${i + 1}`),
+        size: 8,
+        type: 'fixed',
+        status: 'active',
+        minCourtsToKeep: 2,
+        voteBuffer: voteBuffer5,
+        prebookedCourts: [
+          { court: 'Court 1', reservationId: 'res-p-1' },
+          { court: 'Court 2', reservationId: 'res-p-2' }
+        ],
+        advanceBookedCourts: [
+          { court: 'Court 1', reservationId: 'res-p-1' },
+          { court: 'Court 2', reservationId: 'res-p-2' }
+        ],
+        courtReleaseWarningsSent: [],
+        courtReleasesDone: []
+      };
+      await checkCourtReleasesForPoll(mockSock, 'poll_keep2_5v', pollPartialProtected, { activePolls: new Map([['poll_keep2_5v', pollPartialProtected]]), persistPolls: () => {} }, tCheck70);
+      await checkCourtReleasesForPoll(mockSock, 'poll_keep2_5v', pollPartialProtected, { activePolls: new Map([['poll_keep2_5v', pollPartialProtected]]), persistPolls: () => {} }, tCheck90);
+      assert.equal(pollPartialProtected.prebookedCourts.length, 2);
+      assert.equal(pollPartialProtected.partialCourtReleasePending, undefined);
+      assert.equal(cancelledReservations.length, 1);
+
+      // Case C: withinCutoffAtCreation with minCourtsToKeep >= bookedCount suppresses cutoff alert
+      const shortCreated = new Date(playAt - 3 * 60 * 60 * 1000).toISOString();
+      const pollCutoffProtected = {
+        remoteJid: testChatId,
+        when: 'Tonight 9pm',
+        createdAt: shortCreated,
+        playAt: new Date(playAt).toISOString(),
+        options: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'],
+        size: 8,
+        type: 'fixed',
+        status: 'active',
+        minCourtsToKeep: 2,
+        voteBuffer: new Map(),
+        prebookedCourts: [
+          { court: 'Court 1', reservationId: 'res-c-1' },
+          { court: 'Court 2', reservationId: 'res-c-2' }
+        ],
+        advanceBookedCourts: [
+          { court: 'Court 1', reservationId: 'res-c-1' },
+          { court: 'Court 2', reservationId: 'res-c-2' }
+        ]
+      };
+      const cutoffChanged = await checkCourtReleasesForPoll(
+        mockSock,
+        'poll_cutoff_keep2',
+        pollCutoffProtected,
+        { activePolls: new Map([['poll_cutoff_keep2', pollCutoffProtected]]), persistPolls: () => {} },
+        playAt - 2 * 60 * 60 * 1000
+      );
+      assert.equal(cutoffChanged, false);
+      assert.equal(pollCutoffProtected.cutoffAutoReleaseAlerted, undefined);
+    });
+
+    it('inherits group/schedule default, allows 0/off override, reverts with default, and clears partialCourtReleasePending', async () => {
+      const origGetMin = groupsConfig.getMinCourtsToKeep;
+      groupsConfig.getMinCourtsToKeep = () => 1;
+      try {
+        const cancelledReservations = [];
+        scvcc.cancelCourtReservation = async (resId, chatId) => {
+          cancelledReservations.push({ resId, chatId });
+          return { success: true, message: `Reservation #${resId} cancelled.` };
+        };
+        const messagesSent = [];
+        const mockSock = buildMockSock(messagesSent, cancelledReservations);
+
+        const t0 = new Date('2026-10-19T08:40:00.000Z').getTime();
+        const playAt = new Date('2026-10-21T04:00:00.000Z').getTime();
+        const tCheck70 = t0 + 1820 * 60 * 1000;
+
+        const pollState = {
+          remoteJid: testChatId,
+          when: 'Thursday 9pm',
+          createdAt: new Date(t0).toISOString(),
+          playAt: new Date(playAt).toISOString(),
+          options: ['Player 1', 'Player 2', 'Player 3', 'Player 4'],
+          size: 4,
+          type: 'fixed',
+          status: 'active',
+          creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+          voteBuffer: new Map(),
+          prebookedCourts: [{ court: 'Court 1', reservationId: 'res-inherit-1' }],
+          advanceBookedCourts: [{ court: 'Court 1', reservationId: 'res-inherit-1' }],
+          courtReleaseWarningsSent: [70],
+          courtReleasesDone: [],
+          partialCourtReleasePending: {
+            milestone: 70,
+            warningSentAt: t0 + 1790 * 60 * 1000,
+            expiresAt: tCheck70,
+            court: 'Court 1',
+            baselineVotes: 0
+          }
+        };
+        const context = {
+          activePolls: new Map([['poll_inherit', pollState]]),
+          recurringPolls: new Map(),
+          latestPollIdByChat: new Map([[testChatId, 'poll_inherit']]),
+          messageStore: new Map(),
+          persistPolls: () => {}
+        };
+
+        // Status shows inherited group default 1
+        const stDefault = pollStatusText(testChatId, { targetId: 'poll_inherit' }, context);
+        assert.match(stDefault, /Min Courts to Keep: 1/);
+
+        // Raise floor to 1 explicitly -> clears active partialCourtReleasePending & warning milestone 70
+        const setOneRes = await handlePollCommand(mockSock, '!minkeepcourts 1', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+        assert.match(setOneRes, /1 court/);
+        assert.equal(pollState.partialCourtReleasePending, null);
+        assert.equal(pollState.courtReleaseWarningsSent.includes(70), false);
+
+        // Override group default to 0 via !minkeepcourts off -> shows 0 (override) and lets 70% cancel Court 1
+        const setOffRes = await handlePollCommand(mockSock, '!minkeepcourts off', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+        assert.match(setOffRes, /Disabled minimum courts to keep \(0\)/i);
+        assert.equal(pollState.minCourtsToKeep, 0);
+        assert.match(pollStatusText(testChatId, { targetId: 'poll_inherit' }, context), /Min Courts to Keep: 0 \(override\)/);
+
+        // Reset to default deletes explicit override and inherits group default (1) again
+        const resetRes = await handlePollCommand(mockSock, '!minkeepcourts default', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+        assert.match(resetRes, /Reset minimum courts to keep.*default/i);
+        assert.equal(pollState.minCourtsToKeep, undefined);
+        assert.match(pollStatusText(testChatId, { targetId: 'poll_inherit' }, context), /Min Courts to Keep: 1/);
+
+        // Explicitly set off again and confirm Court 1 cancels when 0 override is active
+        await handlePollCommand(mockSock, '!minkeepcourts off', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+        // Creator counts as 1 player -> 70% triggers 30m partial warning first, then cancels after lead window
+        await checkCourtReleasesForPoll(mockSock, 'poll_inherit', pollState, context, tCheck70);
+        assert.ok(pollState.partialCourtReleasePending, 'Expected 30-min partial warning for 1-player poll');
+        await checkCourtReleasesForPoll(mockSock, 'poll_inherit', pollState, context, tCheck70 + 31 * 60 * 1000);
+        assert.equal(pollState.prebookedCourts.length, 0);
+        assert.equal(cancelledReservations.length, 1);
+        assert.equal(cancelledReservations[0].resId, 'res-inherit-1');
+      } finally {
+        groupsConfig.getMinCourtsToKeep = origGetMin;
+      }
+    });
+
+    it('enforces validation, auth, all-poll updates, quoted targeting, split-poll sync, idempotency, and executeTool', async () => {
+      const mockSock = buildMockSock();
+      const sessionId = 'session_mkc_split';
+      const part1 = {
+        id: 'poll_mkc_1',
+        parentPollId: sessionId,
+        partNumber: 1,
+        sessionTotalSize: 16,
+        size: 12,
+        when: 'Saturday 8am',
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 1', reservationId: '801' }, { court: 'Court 2', reservationId: '802' }],
+        voteBuffer: new Map()
+      };
+      const part2 = {
+        id: 'poll_mkc_2',
+        parentPollId: sessionId,
+        partNumber: 2,
+        sessionTotalSize: 16,
+        size: 4,
+        when: 'Saturday 8am',
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 1', reservationId: '801' }, { court: 'Court 2', reservationId: '802' }],
+        voteBuffer: new Map()
+      };
+      const sundayPoll = {
+        id: 'poll_mkc_sun',
+        when: 'Sunday 9am',
+        size: 8,
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 5', reservationId: '905' }],
+        voteBuffer: new Map()
+      };
+      const noCourtPoll = {
+        id: 'poll_mkc_nocourt',
+        when: 'Monday 6pm',
+        size: 4,
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [],
+        voteBuffer: new Map()
+      };
+
+      const context = {
+        activePolls: new Map([
+          ['poll_mkc_1', part1],
+          ['poll_mkc_2', part2],
+          ['poll_mkc_sun', sundayPoll],
+          ['poll_mkc_nocourt', noCourtPoll]
+        ]),
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, 'poll_mkc_sun']]),
+        messageStore: new Map(),
+        persistPolls: () => {}
+      };
+
+      // Invalid value & missing value
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!minkeepcourts 25', context), /0 and 20/);
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!minkeepcourts Sunday 9am', context), /Please specify the minimum number of courts to keep/i);
+
+      // Multi-poll disambiguation when target omitted
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!minkeepcourts 1', context), /Please specify which poll/i);
+
+      // Permissions: non-creator cannot edit poll, non-admin cannot use 'all'
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Other', 'other@s.whatsapp.net', '!minkeepcourts Sunday 9am 1', context), /Only the poll creator or group admins/i);
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Creator', 'creator@s.whatsapp.net', '!minkeepcourts all 1', context), /Only group admins/i);
+
+      // Quoted targeting + split sibling sync + idempotency
+      const quotedRes = await handleMinKeepCourts(mockSock, testChatId, 'Creator', 'creator@s.whatsapp.net', '!minkeepcourts 1', { ...context, quotedPollId: 'poll_mkc_2' });
+      assert.match(quotedRes, /Saturday 8am/);
+      assert.equal(part1.minCourtsToKeep, 1);
+      assert.equal(part2.minCourtsToKeep, 1);
+      assert.equal(sundayPoll.minCourtsToKeep, undefined);
+      assert.match(await handleMinKeepCourts(mockSock, testChatId, 'Creator', 'creator@s.whatsapp.net', '!minkeepcourts 1', { ...context, quotedPollId: 'poll_mkc_1' }), /already set to \*1 court\*/i);
+
+      // Split poll status displays floor
+      assert.match(pollStatusText(testChatId, { targetId: 'poll_mkc_1' }, context), /Min Courts to Keep: 1/);
+
+      // Admin all updates remaining court poll only (skips no-court poll)
+      const allRes = await handleMinKeepCourts(mockSock, testChatId, 'Admin', 'admin@s.whatsapp.net', '!minkeepcourts all 2', context);
+      assert.match(allRes, /Saturday 8am/);
+      assert.match(allRes, /Sunday 9am/);
+      assert.equal(part1.minCourtsToKeep, 2);
+      assert.equal(part2.minCourtsToKeep, 2);
+      assert.equal(sundayPoll.minCourtsToKeep, 2);
+      assert.equal(noCourtPoll.minCourtsToKeep, undefined);
+
+      // executeTool dispatches set_min_keep_courts
+      const toolRes = await executeTool(
+        mockSock,
+        testChatId,
+        'Admin',
+        { name: 'set_min_keep_courts', input: { pollId: sessionId, minCourtsToKeep: 1 } },
+        { key: { remoteJid: testChatId, participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(toolRes, /1 court/);
+      assert.equal(part1.minCourtsToKeep, 1);
+      assert.equal(part2.minCourtsToKeep, 1);
+
+      const toolDefaultAll = await executeTool(
+        mockSock,
+        testChatId,
+        'Admin',
+        { name: 'set_min_keep_courts', input: { all: true, minCourtsToKeep: 'default' } },
+        { key: { remoteJid: testChatId, participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(toolDefaultAll, /Reset minimum courts to keep to default/i);
+      assert.equal(part1.minCourtsToKeep, undefined);
+      assert.equal(part2.minCourtsToKeep, undefined);
+      assert.equal(sundayPoll.minCourtsToKeep, undefined);
     });
   });
 });

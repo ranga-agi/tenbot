@@ -7,7 +7,7 @@ describe('claudeTools', () => {
     assert(Array.isArray(CLAUDE_TOOLS));
     assert(Array.isArray(CACHED_CLAUDE_TOOLS));
     assert.equal(CLAUDE_TOOLS.length, CACHED_CLAUDE_TOOLS.length);
-    assert.equal(CLAUDE_TOOLS.length, 64);
+    assert.equal(CLAUDE_TOOLS.length, 65);
   });
 
   it('should ensure each tool has name, description, and valid input_schema', () => {
@@ -65,6 +65,7 @@ describe('claudeTools', () => {
       'release_poll_courts',
       'pause_court_cancellation',
       'resume_court_cancellation',
+      'set_min_keep_courts',
       'rematch',
       'parse_lineup',
       'stop_poll',
@@ -103,5 +104,24 @@ describe('claudeTools', () => {
     for (const exp of expected) {
       assert.ok(toolNames.has(exp), `Expected tool "${exp}" to be present in CLAUDE_TOOLS`);
     }
+  });
+
+  it('should define minCourtsToKeep schema across court, poll, recurring, and group tools', () => {
+    const byName = new Map(CLAUDE_TOOLS.map((t) => [t.name, t]));
+    for (const toolName of [
+      'simulate_poll',
+      'create_poll',
+      'set_min_keep_courts',
+      'schedule_recurring_poll',
+      'modify_recurring_poll',
+      'modify_poll_instance',
+      'add_group',
+      'update_group_config'
+    ]) {
+      const tool = byName.get(toolName);
+      assert.ok(tool, `Missing tool ${toolName}`);
+      assert.ok(tool.input_schema.properties.minCourtsToKeep, `Expected minCourtsToKeep on ${toolName}`);
+    }
+    assert.deepEqual(byName.get('set_min_keep_courts').input_schema.required, ['minCourtsToKeep']);
   });
 });
