@@ -192,7 +192,7 @@ describe('help', () => {
       assert.equal(overview.includes('!suspendcert'), false);
 
       // No --group options inside group chat
-      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds', 'leaderboard', 'setlineup', 'publishlineup']) {
+      for (const topic of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'pausecourtcancel', 'simulatepoll', 'alias', 'weather', 'h2h', 'stats', 'odds', 'leaderboard', 'setlineup', 'publishlineup']) {
         const topicHelp = helpText(topic, caps);
         assert.equal(topicHelp.includes('--group='), false, `Topic "${topic}" should not advertise --group inside group chat`);
       }
@@ -204,6 +204,12 @@ describe('help', () => {
       const statusHelp = helpText('pollstatus', caps);
       assert.equal(statusHelp.includes('!allpolls'), false);
       assert.equal(statusHelp.includes('!cleanuppolls'), false);
+
+      const pauseCancelHelp = helpText('pausecourtcancel', caps);
+      assert.match(pauseCancelHelp, /!pausecourtcancel/);
+      assert.equal(pauseCancelHelp.includes('!pauseallcourtcancel'), false);
+      assert.equal(pauseCancelHelp.includes('!holdallcourts'), false);
+      assert.equal(pauseCancelHelp.includes('(Admin only)'), false);
 
       const cancelHelp = helpText('cancelpoll', caps);
       assert.equal(cancelHelp.includes('!cancelallpolls'), false);
@@ -309,13 +315,14 @@ describe('help', () => {
       assert.equal(overview.includes('!courts'), false);
       assert.equal(overview.includes('!bookcourt'), false);
       assert.equal(overview.includes('!releasecourt'), false);
+      assert.equal(overview.includes('!pausecourtcancel'), false);
       assert.equal(overview.includes('!refreshratings'), false);
       assert.equal(overview.includes('!certstatus'), false);
       assert.equal(overview.includes('--courts-strategy'), false);
       assert.match(overview, /!poll \[size\/opt-in/);
       assert.match(overview, /!reset\b/);
 
-      for (const hiddenCmd of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'releasecourt', 'pausecourtbookings', 'certstatus', 'trconfig', 'refreshratings']) {
+      for (const hiddenCmd of ['courts', 'bookings', 'bookcourt', 'modifycourt', 'cancelcourt', 'mybookings', 'webcam', 'releasecourt', 'pausecourtcancel', 'resumecourtcancel', 'holdcourts', 'pausecourtbookings', 'certstatus', 'trconfig', 'refreshratings']) {
         assert.match(helpText(hiddenCmd, noFeaturesAdminCaps), /Unknown command/, `Command "${hiddenCmd}" should be hidden when disabled`);
       }
 

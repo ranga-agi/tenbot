@@ -7,7 +7,7 @@ describe('claudeTools', () => {
     assert(Array.isArray(CLAUDE_TOOLS));
     assert(Array.isArray(CACHED_CLAUDE_TOOLS));
     assert.equal(CLAUDE_TOOLS.length, CACHED_CLAUDE_TOOLS.length);
-    assert.equal(CLAUDE_TOOLS.length, 62);
+    assert.equal(CLAUDE_TOOLS.length, 64);
   });
 
   it('should ensure each tool has name, description, and valid input_schema', () => {
@@ -63,6 +63,8 @@ describe('claudeTools', () => {
       'cancel_all_polls',
       'cancel_poll',
       'release_poll_courts',
+      'pause_court_cancellation',
+      'resume_court_cancellation',
       'rematch',
       'parse_lineup',
       'stop_poll',

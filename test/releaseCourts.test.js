@@ -4,9 +4,14 @@ const assert = require('node:assert/strict');
 const scvcc = require('../lib/scvcc');
 const namesStore = require('../lib/names');
 const pollCommands = require('../lib/commands/poll');
+const { executeTool } = require('../lib/commands');
 const {
   parseReleaseCourtsArgs,
   handleReleasePollCourts,
+  parsePauseResumeCourtCancelArgs,
+  handlePauseResumeCourtCancellation,
+  checkCourtReleasesForPoll,
+  pollStatusText,
   handlePollCommand,
   executePollTool
 } = pollCommands;
@@ -874,6 +879,329 @@ describe('Release Courts for Poll', () => {
       assert.equal(pollState.slotLimit, 8);
       assert.equal(pollState.prebookedCourts.length, 1);
       assert.equal(cancelledReservations[0].resId, '932');
+    });
+  });
+
+  describe('Pause & Resume Automatic Court Cancellation', () => {
+    const crypto = require('crypto');
+    const testChatId = '120363403838804497@g.us';
+
+    function makeOptHash(name) {
+      return crypto.createHash('sha256').update(name).digest();
+    }
+
+    function buildMockSock(messagesSent = [], cancelledReservations = []) {
+      return {
+        user: { id: 'tenbot@s.whatsapp.net' },
+        groupMetadata: async () => ({
+          participants: [
+            { id: 'admin@s.whatsapp.net', admin: 'admin' },
+            { id: 'creator@s.whatsapp.net', admin: null },
+            { id: 'other@s.whatsapp.net', admin: null }
+          ]
+        }),
+        sendMessage: async (jid, msg) => {
+          messagesSent.push({ jid, msg });
+          return { key: { id: `msg_${messagesSent.length}`, remoteJid: jid } };
+        },
+        _cancelledReservations: cancelledReservations
+      };
+    }
+
+    beforeEach(() => {
+      scvcc.cancelCourtReservation = async (resId, chatId) => {
+        return { success: true, message: `Reservation #${resId} cancelled.` };
+      };
+    });
+
+    describe('parsePauseResumeCourtCancelArgs', () => {
+      it('parses empty, all, and poll target forms across aliases', () => {
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!pausecourtcancel'), { isAll: false, target: null });
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!pausecourtcancel all'), { isAll: true, target: null });
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!pausecourtcancel --all'), { isAll: true, target: null });
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!resumecourtcancel 7pm'), { isAll: false, target: '7pm' });
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!holdcourts rec_1 --group="SouthBay"'), { isAll: false, target: 'rec_1' });
+        assert.deepEqual(parsePauseResumeCourtCancelArgs('!unholdcourts "Monday 7pm"'), { isAll: false, target: 'Monday 7pm' });
+      });
+    });
+
+    it('pauses low-vote court cancellation across checkpoints, clears pending warning countdown, and resumes cleanly', async () => {
+      const messagesSent = [];
+      const cancelledReservations = [];
+      scvcc.cancelCourtReservation = async (resId, chatId) => {
+        cancelledReservations.push({ resId, chatId });
+        return { success: true, message: `Reservation #${resId} cancelled.` };
+      };
+      const mockSock = buildMockSock(messagesSent, cancelledReservations);
+
+      const t0 = new Date('2026-10-19T08:40:00.000Z').getTime();
+      const playAt = new Date('2026-10-21T04:00:00.000Z').getTime();
+      const tWarn70 = t0 + 1815 * 60 * 1000;
+      const tCheck70 = t0 + 1820 * 60 * 1000;
+      const tCheck80 = t0 + 2080 * 60 * 1000;
+      const tCheck90 = t0 + 2340 * 60 * 1000;
+
+      const pollId = 'poll_pause_chk';
+      const options = Array.from({ length: 12 }, (_, i) => `Player ${i + 1}`);
+      const voteBuffer = new Map();
+      // 7 votes -> 3rd court (Court 3) is at risk at 70% mark
+      for (let i = 1; i <= 7; i++) {
+        voteBuffer.set(`voter${i}@s.whatsapp.net`, {
+          pollUpdateMessageKey: { remoteJid: testChatId, participant: `voter${i}@s.whatsapp.net` },
+          vote: { selectedOptions: [makeOptHash(`Player ${i}`)] }
+        });
+      }
+
+      const pollState = {
+        remoteJid: testChatId,
+        when: 'Tuesday 9pm',
+        createdAt: new Date(t0).toISOString(),
+        playAt: new Date(playAt).toISOString(),
+        options,
+        size: 12,
+        type: 'fixed',
+        status: 'active',
+        creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+        voteBuffer,
+        prebookedCourts: [
+          { court: 'Court 1', player: 'P1', reservationId: 'res-1' },
+          { court: 'Court 2', player: 'P2', reservationId: 'res-2' },
+          { court: 'Court 3', player: 'P3', reservationId: 'res-3' }
+        ],
+        advanceBookedCourts: [
+          { court: 'Court 1', reservationId: 'res-1' },
+          { court: 'Court 2', reservationId: 'res-2' },
+          { court: 'Court 3', reservationId: 'res-3' }
+        ],
+        courtReleaseWarningsSent: [],
+        courtReleasesDone: [],
+        invalidSlotVotesNotified: [],
+        partialCourtReleasePending: {
+          milestone: 70,
+          warnedAt: tWarn70,
+          releaseAt: tCheck70,
+          courtsToReleaseCount: 1
+        }
+      };
+      pollState.courtReleaseWarningsSent.push(70);
+
+      const messageStore = new Map();
+      messageStore.set(`${testChatId}:${pollId}`, {
+        pollCreationMessage: {
+          options: options.map((o) => ({ optionName: o }))
+        }
+      });
+
+      let persistCount = 0;
+      const activePolls = new Map([[pollId, pollState]]);
+      const context = {
+        activePolls,
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, pollId]]),
+        messageStore,
+        persistPolls: () => { persistCount++; }
+      };
+
+      // Creator pauses court cancellation via command router (!pausecourtcancel)
+      const pauseRes = await handlePollCommand(mockSock, '!pausecourtcancel', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+      assert.match(pauseRes, /Automatic court cancellation paused/i);
+      assert.match(pauseRes, /Court 1, Court 2, Court 3/);
+      assert.equal(pollState.courtReleasePaused, true);
+      assert.equal(pollState.courtReleasePausedBy, 'Creator');
+      assert.equal(pollState.partialCourtReleasePending, null);
+      assert.equal(pollState.courtReleaseWarningsSent.includes(70), false, 'Uncompleted warning milestone should be cleared when paused');
+      assert.equal(persistCount, 1);
+
+      // Repeat pause is idempotent
+      const repeatPauseRes = await handlePollCommand(mockSock, '!holdcourts', testChatId, 'Admin', 'admin@s.whatsapp.net', null, context);
+      assert.match(repeatPauseRes, /already paused/i);
+
+      // Poll status reflects paused state
+      const statusPaused = pollStatusText(testChatId, { targetId: pollId }, context);
+      assert.match(statusPaused, /Court Auto-Cancel: PAUSED \(by Creator\)/);
+
+      // While paused, 70%, 80%, and 90% release checks do nothing
+      assert.equal(await checkCourtReleasesForPoll(mockSock, pollId, pollState, context, tCheck70), false);
+      assert.equal(await checkCourtReleasesForPoll(mockSock, pollId, pollState, context, tCheck80), false);
+      assert.equal(await checkCourtReleasesForPoll(mockSock, pollId, pollState, context, tCheck90), false);
+      assert.equal(pollState.prebookedCourts.length, 3);
+      assert.equal(cancelledReservations.length, 0);
+      assert.equal(messagesSent.length, 0);
+
+      // Resume via !unholdcourts alias
+      const resumeRes = await handlePollCommand(mockSock, '!unholdcourts', testChatId, 'Admin', 'admin@s.whatsapp.net', null, context);
+      assert.match(resumeRes, /Automatic court cancellation resumed/i);
+      assert.equal(pollState.courtReleasePaused, undefined);
+      assert.equal(pollState.courtReleasePausedAt, undefined);
+      assert.equal(pollState.courtReleasePausedBy, undefined);
+      assert.equal(persistCount, 2);
+
+      // Poll status no longer shows paused
+      const statusResumed = pollStatusText(testChatId, { targetId: pollId }, context);
+      assert.equal(statusResumed.includes('Court Auto-Cancel: PAUSED'), false);
+
+      // Now checkCourtReleasesForPoll warns and cancels Court 3 again
+      await checkCourtReleasesForPoll(mockSock, pollId, pollState, context, tWarn70);
+      assert.equal(pollState.courtReleaseWarningsSent.includes(70), true);
+      assert.equal(pollState.prebookedCourts.length, 3);
+
+      await checkCourtReleasesForPoll(mockSock, pollId, pollState, context, tCheck70);
+      assert.equal(pollState.courtReleasesDone.includes(70), true);
+      assert.equal(pollState.prebookedCourts.length, 2);
+      assert.equal(cancelledReservations.length, 1);
+      assert.equal(cancelledReservations[0].resId, 'res-3');
+    });
+
+    it('enforces creator/admin permissions for single poll and admin-only for all', async () => {
+      const mockSock = buildMockSock();
+      const pollId = 'poll_perm_pause';
+      const pollState = {
+        remoteJid: testChatId,
+        when: 'Wed 7pm',
+        size: 8,
+        status: 'active',
+        creator: { name: 'Creator', jid: 'creator@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 1', reservationId: '101' }]
+      };
+      const context = {
+        activePolls: new Map([[pollId, pollState]]),
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, pollId]]),
+        persistPolls: () => {}
+      };
+
+      const nonCreatorRes = await handlePollCommand(mockSock, '!pausecourtcancel', testChatId, 'Other', 'other@s.whatsapp.net', null, context);
+      assert.match(nonCreatorRes, /Only the poll creator or group admins/i);
+      assert.equal(pollState.courtReleasePaused, undefined);
+
+      const nonAdminAllRes = await handlePollCommand(mockSock, '!pausecourtcancel all', testChatId, 'Creator', 'creator@s.whatsapp.net', null, context);
+      assert.match(nonAdminAllRes, /Only group admins can pause court cancellation for all polls/i);
+      assert.equal(pollState.courtReleasePaused, undefined);
+    });
+
+    it('supports all-poll pause/resume, split-poll sibling sync, quoted poll targeting, and executeTool dispatch', async () => {
+      const mockSock = buildMockSock();
+      const sessionId = 'session_pause_split';
+      const part1 = {
+        id: 'poll_ps_1',
+        parentPollId: sessionId,
+        partNumber: 1,
+        sessionTotalSize: 16,
+        size: 12,
+        when: 'Saturday 8am',
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 1', reservationId: '801' }, { court: 'Court 2', reservationId: '802' }],
+        voteBuffer: new Map()
+      };
+      const part2 = {
+        id: 'poll_ps_2',
+        parentPollId: sessionId,
+        partNumber: 2,
+        sessionTotalSize: 16,
+        size: 4,
+        when: 'Saturday 8am',
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 1', reservationId: '801' }, { court: 'Court 2', reservationId: '802' }],
+        voteBuffer: new Map()
+      };
+      const sundayPoll = {
+        id: 'poll_ps_sun',
+        when: 'Sunday 9am',
+        size: 8,
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [{ court: 'Court 5', reservationId: '905' }],
+        voteBuffer: new Map()
+      };
+      const noCourtPoll = {
+        id: 'poll_no_court',
+        when: 'Monday 6pm',
+        size: 4,
+        status: 'active',
+        remoteJid: testChatId,
+        creator: { name: 'Admin', jid: 'admin@s.whatsapp.net' },
+        prebookedCourts: [],
+        voteBuffer: new Map()
+      };
+
+      const activePolls = new Map([
+        ['poll_ps_1', part1],
+        ['poll_ps_2', part2],
+        ['poll_ps_sun', sundayPoll],
+        ['poll_no_court', noCourtPoll]
+      ]);
+      const context = {
+        activePolls,
+        recurringPolls: new Map(),
+        latestPollIdByChat: new Map([[testChatId, 'poll_ps_sun']]),
+        messageStore: new Map(),
+        persistPolls: () => {}
+      };
+
+      // Targetless with 2 court polls prompts disambiguation
+      const disambig = await handlePollCommand(mockSock, '!pausecourtcancel', testChatId, 'Admin', 'admin@s.whatsapp.net', null, context);
+      assert.match(disambig, /Please specify which poll/i);
+
+      // Reply/quote targets specific split sibling & syncs across both siblings
+      const quotedMsg = { message: { extendedTextMessage: { contextInfo: { stanzaId: 'poll_ps_2' } } } };
+      const pauseQuoted = await handlePollCommand(mockSock, '!pausecourtcancel', testChatId, 'Admin', 'admin@s.whatsapp.net', quotedMsg, context);
+      assert.match(pauseQuoted, /Saturday 8am/);
+      assert.equal(part1.courtReleasePaused, true);
+      assert.equal(part2.courtReleasePaused, true);
+      assert.equal(sundayPoll.courtReleasePaused, undefined);
+
+      // Split poll status shows paused line
+      const splitStatus = pollStatusText(testChatId, { targetId: 'poll_ps_1' }, context);
+      assert.match(splitStatus, /Court Auto-Cancel: PAUSED/);
+
+      // Pause remaining via !pauseallcourtcancel
+      const pauseAll = await handlePollCommand(mockSock, '!pauseallcourtcancel', testChatId, 'Admin', 'admin@s.whatsapp.net', null, context);
+      assert.match(pauseAll, /Sunday 9am/);
+      assert.equal(sundayPoll.courtReleasePaused, true);
+      assert.equal(noCourtPoll.courtReleasePaused, undefined);
+
+      // executeTool dispatches pause_court_cancellation & resume_court_cancellation
+      const toolResumeOne = await executeTool(
+        mockSock,
+        testChatId,
+        'Admin',
+        { name: 'resume_court_cancellation', input: { pollId: sessionId } },
+        { key: { remoteJid: testChatId, participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(toolResumeOne, /resumed/i);
+      assert.equal(part1.courtReleasePaused, undefined);
+      assert.equal(part2.courtReleasePaused, undefined);
+      assert.equal(sundayPoll.courtReleasePaused, true);
+
+      const toolPauseOne = await executeTool(
+        mockSock,
+        testChatId,
+        'Admin',
+        { name: 'pause_court_cancellation', input: { pollId: sessionId } },
+        { key: { remoteJid: testChatId, participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(toolPauseOne, /paused/i);
+      assert.equal(part1.courtReleasePaused, true);
+
+      const toolResumeAll = await executeTool(
+        mockSock,
+        testChatId,
+        'Admin',
+        { name: 'resume_court_cancellation', input: { all: true } },
+        { key: { remoteJid: testChatId, participant: 'admin@s.whatsapp.net' } },
+        context
+      );
+      assert.match(toolResumeAll, /resumed/i);
+      assert.equal(part1.courtReleasePaused, undefined);
+      assert.equal(part2.courtReleasePaused, undefined);
+      assert.equal(sundayPoll.courtReleasePaused, undefined);
     });
   });
 });
