@@ -61,6 +61,11 @@ const {
   normalizeMaxLlmCallsPerDay,
   formatMaxLlmCallsPerDayLabel,
   getMaxLlmCallsPerDay,
+  DEFAULT_MIN_PLAYERS_TO_KEEP_COURT,
+  parseMinPlayersToKeepCourt,
+  normalizeMinPlayersToKeepCourt,
+  formatMinPlayersToKeepCourtLabel,
+  getMinPlayersToKeepCourt,
   getSuperAdminLids
 } = require('../lib/groupsConfig');
 const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
@@ -1015,6 +1020,90 @@ describe('groupsConfig', () => {
           const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'LlmLimitGroupA', maxLlmCallsPerDay: 'default' }, superJid, 'dm@s.whatsapp.net');
           assert.match(toolRes, /\*Max LLM Calls Per Day:\* 30 calls \/ day/);
           assert.equal(loadRawConfig().groups[groupA].maxLlmCallsPerDay, undefined);
+        }
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('minPlayersToKeepCourt per-group configuration', () => {
+    it('defaults to 3, validates [2, 4], supports defaults inheritance, alias normalization, reset, and formatting', async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000088881@g.us';
+        const groupB = '120363000000088882@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(DEFAULT_MIN_PLAYERS_TO_KEEP_COURT, 3);
+        assert.equal(getGroupConfig().minPlayersToKeepCourt, 3);
+        assert.equal(getMinPlayersToKeepCourt(null), 3);
+        assert.equal(parseMinPlayersToKeepCourt(2), 2);
+        assert.equal(parseMinPlayersToKeepCourt('4'), 4);
+        assert.equal(parseMinPlayersToKeepCourt('default'), null);
+        assert.equal(parseMinPlayersToKeepCourt(1), undefined);
+        assert.equal(parseMinPlayersToKeepCourt(5), undefined);
+        assert.equal(parseMinPlayersToKeepCourt(2.5), undefined);
+        assert.equal(parseMinPlayersToKeepCourt('abc'), undefined);
+        assert.equal(normalizeMinPlayersToKeepCourt(null, 2), 2);
+        assert.equal(formatMinPlayersToKeepCourtLabel(2), '2 players');
+        assert.equal(formatMinPlayersToKeepCourtLabel(3), '3 players (Default)');
+
+        const addedA = addGroup(groupA, {
+          name: 'MinKeepGroupA',
+          minPlayersToKeepCourt: '2'
+        });
+        assert.equal(addedA.minPlayersToKeepCourt, 2);
+        assert.equal(getMinPlayersToKeepCourt(groupA), 2);
+        assert.equal(getGroupConfig(groupA).minPlayersToKeepCourt, 2);
+
+        const addedB = addGroup(groupB, { name: 'MinKeepGroupB' });
+        assert.equal(addedB.minPlayersToKeepCourt, undefined);
+        assert.equal(getMinPlayersToKeepCourt(groupB), 3);
+
+        assert.throws(() => addGroup('120363000000088883@g.us', { name: 'BadMinKeep', minPlayersToKeepCourt: 1 }), /Invalid minimum players to keep court/);
+        assert.throws(() => updateGroupConfig(groupA, { minPlayersToKeepCourt: '5' }), /Invalid minimum players to keep court/);
+        assert.throws(() => updateGroupConfig(groupA, { minPlayersToKeepCourt: 'abc' }), /Invalid minimum players to keep court/);
+
+        assert.match(formatGroupConfig(groupA), /\*Min Players To Keep Court:\* 2 players/);
+        assert.match(formatGroupConfig(groupB), /\*Min Players To Keep Court:\* 3 players \(Default\)/);
+        assert.match(formatAllGroupsConfig(), /• Min Players To Keep Court: 3 players \(Default\)/);
+
+        // Alias normalization + canonical storage
+        updateGroupConfig(groupA, { minDoublesPlayersToKeepCourt: '4' });
+        assert.equal(getMinPlayersToKeepCourt(groupA), 4);
+        assert.equal(loadRawConfig().groups[groupA].minDoublesPlayersToKeepCourt, undefined);
+        assert.equal(loadRawConfig().groups[groupA].minPlayersToKeepCourt, 4);
+
+        // Reset to 'default' removes group override and inherits defaults.minPlayersToKeepCourt
+        updateGroupConfig(groupA, { minPlayersToKeepCourt: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].minPlayersToKeepCourt, undefined);
+
+        const cfg = loadRawConfig();
+        cfg.defaults.minPlayersToKeepCourt = 2;
+        saveRawConfig(cfg);
+        assert.equal(getMinPlayersToKeepCourt(null), 2);
+        assert.equal(getMinPlayersToKeepCourt(groupA), 2);
+        assert.equal(getMinPlayersToKeepCourt(groupB), 2);
+        assert.match(formatAllGroupsConfig(), /• Min Players To Keep Court: 2 players/);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig MinKeepGroupA minPlayersToKeepCourt=3', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Min Players To Keep Court:\* 3 players \(Default\)/);
+          assert.equal(getMinPlayersToKeepCourt(groupA), 3);
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'MinKeepGroupA', minPlayersToKeepCourt: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Min Players To Keep Court:\* 2 players/);
+          assert.equal(loadRawConfig().groups[groupA].minPlayersToKeepCourt, undefined);
         }
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
