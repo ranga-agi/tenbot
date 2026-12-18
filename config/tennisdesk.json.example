@@ -54,6 +54,7 @@
     "mid-peninsula"
   ],
   "refreshIntervalDays": 14,
+  "notFoundRefreshIntervalDays": 35,
   "minGapMs": 1500,
   "jitterMs": 600,
   "enabled": true

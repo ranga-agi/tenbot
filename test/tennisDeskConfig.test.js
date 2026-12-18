@@ -25,6 +25,8 @@ describe('tennisDeskConfig', () => {
     delete process.env.TENNISDESK_ENABLED;
     delete process.env.TENNISDESK_PREFERRED_LOCATION;
     delete process.env.TENNISDESK_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNISDESK_NOT_FOUND_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNIS_DESK_NOT_FOUND_REFRESH_INTERVAL_DAYS;
     delete process.env.TENNISDESK_MIN_GAP_MS;
     delete process.env.TENNISDESK_JITTER_MS;
     delete process.env.TENNISRECORD_URL;
@@ -33,6 +35,8 @@ describe('tennisDeskConfig', () => {
     delete process.env.TENNISRECORD_ENABLED;
     delete process.env.TENNISRECORD_PREFERRED_LOCATION;
     delete process.env.TENNISRECORD_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNISRECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNIS_RECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS;
 
     if (origDeskFileContent !== null) {
       fs.writeFileSync(testConfigFile, origDeskFileContent, 'utf8');
@@ -66,6 +70,9 @@ describe('tennisDeskConfig', () => {
       assert.equal(cfg.minGapMs, 1500);
       assert.equal(cfg.jitterMs, 600);
       assert.equal(cfg.enabled, true);
+      assert.equal(cfg.refreshIntervalDays, 14);
+      assert.equal(cfg.notFoundRefreshIntervalDays, 35);
+      assert.equal(cfg.notFoundRefreshIntervalMs, 35 * 86400000);
       assert.equal(cfg.preferredCity, 'San Jose');
       assert.ok(Array.isArray(cfg.bayAreaSlugs) && cfg.bayAreaSlugs.includes('south-bay'));
       assert.ok(Array.isArray(cfg.southBaySlugs) && cfg.southBaySlugs.includes('lower-peninsula'));
@@ -78,6 +85,7 @@ describe('tennisDeskConfig', () => {
       process.env.TENNISRECORD_ENABLED = 'false';
       process.env.TENNISRECORD_PREFERRED_LOCATION = 'Sacramento, CA';
       process.env.TENNISRECORD_REFRESH_INTERVAL_DAYS = '30';
+      process.env.TENNISRECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS = '90';
 
       tennisRecordConfig.updateConfig({
         timeout: 22222,
@@ -85,6 +93,8 @@ describe('tennisDeskConfig', () => {
         preferredLocation: 'Sacramento, CA',
         preferredCity: 'Sacramento',
         nearbyCities: ['davis'],
+        refreshIntervalDays: 30,
+        notFoundRefreshIntervalDays: 90,
         enabled: false
       });
 
@@ -99,6 +109,7 @@ describe('tennisDeskConfig', () => {
       assert.equal(tdCfg.preferredLocation, 'San Jose, CA');
       assert.equal(tdCfg.preferredCity, 'San Jose');
       assert.equal(tdCfg.refreshIntervalDays, 14);
+      assert.equal(tdCfg.notFoundRefreshIntervalDays, 35);
       assert.ok(tdCfg.nearbyCities.includes('santa clara'));
       assert.equal(tdCfg.nearbyCities.includes('davis'), false);
     });
@@ -110,6 +121,7 @@ describe('tennisDeskConfig', () => {
       process.env.TENNISDESK_ENABLED = 'false';
       process.env.TENNISDESK_PREFERRED_LOCATION = 'Sunnyvale, CA';
       process.env.TENNISDESK_REFRESH_INTERVAL_DAYS = '7';
+      process.env.TENNISDESK_NOT_FOUND_REFRESH_INTERVAL_DAYS = '28';
       process.env.TENNISDESK_MIN_GAP_MS = '2500';
       process.env.TENNISDESK_JITTER_MS = '900';
 
@@ -122,6 +134,8 @@ describe('tennisDeskConfig', () => {
       assert.equal(cfg.preferredLocation, 'Sunnyvale, CA');
       assert.equal(cfg.preferredCity, 'Sunnyvale');
       assert.equal(cfg.refreshIntervalDays, 7);
+      assert.equal(cfg.notFoundRefreshIntervalDays, 28);
+      assert.equal(cfg.notFoundRefreshIntervalMs, 28 * 86400000);
       assert.equal(cfg.minGapMs, 2500);
       assert.equal(cfg.jitterMs, 900);
     });
@@ -133,22 +147,29 @@ describe('tennisDeskConfig', () => {
         timeout: 11000,
         minGapMs: 2000,
         jitterMs: 500,
+        notFoundRefreshIntervalDays: 42,
         bayAreaSlugs: ['south-bay', 'east-bay']
       });
       assert.equal(updated.timeout, 11000);
       assert.equal(updated.minGapMs, 2000);
       assert.equal(updated.jitterMs, 500);
+      assert.equal(updated.notFoundRefreshIntervalDays, 42);
+      assert.equal(tennisDeskConfig.getNotFoundRefreshIntervalDays(), 42);
+      assert.equal(tennisDeskConfig.getNotFoundRefreshIntervalMs(), 42 * 86400000);
       assert.deepEqual(updated.bayAreaSlugs, ['south-bay', 'east-bay']);
 
       assert.ok(fs.existsSync(testConfigFile));
       const parsed = JSON.parse(fs.readFileSync(testConfigFile, 'utf8'));
       assert.equal(parsed.timeout, 11000);
       assert.equal(parsed.minGapMs, 2000);
+      assert.equal(parsed.notFoundRefreshIntervalDays, 42);
       assert.deepEqual(parsed.bayAreaSlugs, ['south-bay', 'east-bay']);
 
       const formatted = tennisDeskConfig.formatConfig();
       assert.ok(formatted.includes('The Tennis Desk Configuration'));
       assert.ok(formatted.includes('2000ms min gap'));
+      assert.ok(formatted.includes('Not-Found Recheck Interval'));
+      assert.ok(formatted.includes('42 days'));
     });
 
     it('returns disabled reason when The Tennis Desk is disabled in tennisDeskConfig', async () => {

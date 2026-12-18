@@ -2287,5 +2287,272 @@ describe('ratings', () => {
         groupsConfig.reloadConfig();
       }
     });
+
+    it("re-checks tennisRecord: false players once every 5 weeks during periodic sweeps without re-alerting", async () => {
+      const fs = require("node:fs");
+      const namesStore = require("../lib/names");
+      const groupsConfig = require("../lib/groupsConfig");
+      const { GROUPS_FILE } = require("../lib/paths");
+      const origTrFetch = tennisRecord.fetchTennisRecordRating;
+      const origTdFetch = tennisDesk.fetchTennisDeskRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+      const origBotSock = ratings.getBotSocket();
+      const origSuperadminEnv = process.env.SUPERADMIN_ACCOUNT;
+      const origNamesContent = fs.existsSync(namesStore.NAMES_FILE) ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsContent = fs.existsSync(ratings.RATINGS_FILE) ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origGroupsContent = fs.existsSync(GROUPS_FILE) ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const groupId = "120363000000068444@g.us";
+      const recentUnfoundLid = "68444000000001@lid";
+      const dueNowFoundLid = "68444000000002@lid";
+      const dueStillUnfoundLid = "68444000000003@lid";
+
+      try {
+        ratingPacer.resetState();
+        ratings.clearAlertsCache();
+        tennisRecord.config.isEnabled = () => true;
+        process.env.SUPERADMIN_ACCOUNT = "99999000000001@lid";
+        const sentAlerts = [];
+        ratings.setBotSocket({
+          sendMessage: async (to, msg) => {
+            sentAlerts.push({ to, msg });
+          }
+        });
+
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: false, ratingProvider: "thetennisdesk" },
+          groups: {
+            [groupId]: { name: "FiveWeekGroup", courtBookingEnabled: false, ratingProvider: "thetennisdesk" }
+          }
+        });
+
+        const threeWeeksAgo = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000).toISOString();
+        const sixWeeksAgo = new Date(Date.now() - 42 * 24 * 60 * 60 * 1000).toISOString();
+
+        namesStore.save({
+          [recentUnfoundLid]: { name: "Recent Unfound", fullName: "Recent Unfound", groups: [groupId] },
+          [dueNowFoundLid]: { name: "Due Now Found", fullName: "Due Now Found", groups: [groupId] },
+          [dueStillUnfoundLid]: { name: "Due Still Unfound", fullName: "Due Still Unfound", groups: [groupId] }
+        });
+        ratings.load().players = {
+          [recentUnfoundLid]: {
+            rating: 3.0,
+            locallyModified: false,
+            tennisRecord: false,
+            tennisRecordUrl: null,
+            tennisRecordLocation: null,
+            lastRefreshedAt: threeWeeksAgo,
+            updatedAt: threeWeeksAgo
+          },
+          [dueNowFoundLid]: {
+            rating: 3.0,
+            locallyModified: false,
+            tennisRecord: false,
+            tennisRecordUrl: null,
+            tennisRecordLocation: null,
+            lastRefreshedAt: sixWeeksAgo,
+            updatedAt: sixWeeksAgo
+          },
+          [dueStillUnfoundLid]: {
+            rating: 3.25,
+            locallyModified: true,
+            tennisRecord: false,
+            tennisRecordUrl: null,
+            tennisRecordLocation: null,
+            lastRefreshedAt: sixWeeksAgo,
+            updatedAt: sixWeeksAgo
+          }
+        };
+        ratings.save();
+
+        const fetched = [];
+        tennisDesk.fetchTennisDeskRating = async (name) => {
+          fetched.push(name);
+          if (name === "Due Now Found") {
+            return {
+              success: true,
+              tennisRecord: true,
+              provider: "thetennisdesk",
+              rating: 3.78,
+              profileUrl: "https://thetennisdesk.com/p/777",
+              location: "San Jose (South Bay)"
+            };
+          }
+          return { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" };
+        };
+        tennisRecord.fetchTennisRecordRating = async () => ({
+          success: false,
+          tennisRecord: false,
+          provider: "tennisrecord",
+          reason: "not_found"
+        });
+
+        const res = await ratings.refreshPeriodicRatings({ force: false, delayMs: 0, chatId: groupId });
+        assert.equal(res.checkedCount, 2);
+        assert.equal(res.updatedCount, 1);
+        assert.equal(res.skippedPausedCount, 1);
+        assert.equal(fetched.includes("Recent Unfound"), false);
+        assert.ok(fetched.includes("Due Now Found"));
+        assert.ok(fetched.includes("Due Still Unfound"));
+        assert.equal(sentAlerts.length, 0, "Should not re-send superadmin alerts for already tennisRecord=false players");
+
+        const playersAfter = ratings.load().players;
+        assert.equal(playersAfter[dueNowFoundLid].tennisRecord, true);
+        assert.equal(playersAfter[dueNowFoundLid].rating, 3.78);
+        assert.equal(playersAfter[dueNowFoundLid].ratingProvider, "thetennisdesk");
+        assert.equal(playersAfter[dueNowFoundLid].tennisRecordUrl, "https://thetennisdesk.com/p/777");
+
+        assert.equal(playersAfter[dueStillUnfoundLid].tennisRecord, false);
+        assert.equal(playersAfter[dueStillUnfoundLid].rating, 3.25);
+        assert.notEqual(playersAfter[dueStillUnfoundLid].lastRefreshedAt, sixWeeksAgo);
+        assert.equal(playersAfter[dueStillUnfoundLid].updatedAt, sixWeeksAgo);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origTrFetch;
+        tennisDesk.fetchTennisDeskRating = origTdFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        ratings.setBotSocket(origBotSock);
+        if (origSuperadminEnv === undefined) delete process.env.SUPERADMIN_ACCOUNT;
+        else process.env.SUPERADMIN_ACCOUNT = origSuperadminEnv;
+        ratingPacer.resetState();
+        const fp = namesStore.getGroupFilePath(groupId);
+        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        if (origNamesContent !== null) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsContent !== null) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsContent !== null) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+
+    it("uses independent per-provider notFoundRefreshIntervalDays for tennisRecord: false rechecks", async () => {
+      const fs = require("node:fs");
+      const namesStore = require("../lib/names");
+      const groupsConfig = require("../lib/groupsConfig");
+      const { GROUPS_FILE, TENNIS_DESK_FILE, TENNIS_RECORD_FILE } = require("../lib/paths");
+      const origTrFetch = tennisRecord.fetchTennisRecordRating;
+      const origTdFetch = tennisDesk.fetchTennisDeskRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+      const origTdEnabled = tennisDesk.config.isEnabled;
+      const origBotSock = ratings.getBotSocket();
+      const origNamesContent = fs.existsSync(namesStore.NAMES_FILE) ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsContent = fs.existsSync(ratings.RATINGS_FILE) ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origGroupsContent = fs.existsSync(GROUPS_FILE) ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origDeskContent = fs.existsSync(TENNIS_DESK_FILE) ? fs.readFileSync(TENNIS_DESK_FILE, "utf-8") : null;
+      const origRecordContent = fs.existsSync(TENNIS_RECORD_FILE) ? fs.readFileSync(TENNIS_RECORD_FILE, "utf-8") : null;
+
+      const groupTd = "120363000000068551@g.us";
+      const groupTr = "120363000000068552@g.us";
+      const tdPlayerLid = "68551000000001@lid";
+      const trPlayerLid = "68552000000001@lid";
+
+      try {
+        ratingPacer.resetState();
+        ratings.clearAlertsCache();
+        tennisDesk.config.updateConfig({ enabled: true, notFoundRefreshIntervalDays: 7 });
+        tennisRecord.config.updateConfig({ enabled: true, notFoundRefreshIntervalDays: 60 });
+        tennisDesk.config.isEnabled = () => true;
+        tennisRecord.config.isEnabled = () => true;
+        ratings.setBotSocket({ sendMessage: async () => {} });
+
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: false, ratingProvider: "thetennisdesk" },
+          groups: {
+            [groupTd]: { name: "TD Custom Interval", courtBookingEnabled: false, ratingProvider: "thetennisdesk" },
+            [groupTr]: { name: "TR Custom Interval", courtBookingEnabled: false, ratingProvider: "tennisrecord" }
+          }
+        });
+
+        const twentyOneDaysAgo = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000).toISOString();
+        namesStore.save({
+          [tdPlayerLid]: { name: "TD Unfound Player", fullName: "TD Unfound Player", groups: [groupTd] },
+          [trPlayerLid]: { name: "TR Unfound Player", fullName: "TR Unfound Player", groups: [groupTr] }
+        });
+        ratings.load().players = {
+          [tdPlayerLid]: {
+            rating: 3.0,
+            locallyModified: false,
+            tennisRecord: false,
+            tennisRecordUrl: null,
+            tennisRecordLocation: null,
+            lastRefreshedAt: twentyOneDaysAgo,
+            updatedAt: twentyOneDaysAgo
+          },
+          [trPlayerLid]: {
+            rating: 3.0,
+            locallyModified: false,
+            tennisRecord: false,
+            tennisRecordUrl: null,
+            tennisRecordLocation: null,
+            lastRefreshedAt: twentyOneDaysAgo,
+            updatedAt: twentyOneDaysAgo
+          }
+        };
+        ratings.save();
+
+        const tdFetched = [];
+        const trFetched = [];
+        tennisDesk.fetchTennisDeskRating = async (name) => {
+          tdFetched.push(name);
+          if (name === "TD Unfound Player") {
+            return {
+              success: true,
+              tennisRecord: true,
+              provider: "thetennisdesk",
+              rating: 3.85,
+              profileUrl: "https://thetennisdesk.com/p/8551",
+              location: "San Jose (South Bay)"
+            };
+          }
+          return { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" };
+        };
+        tennisRecord.fetchTennisRecordRating = async (name) => {
+          trFetched.push(name);
+          return { success: false, tennisRecord: false, provider: "tennisrecord", reason: "not_found" };
+        };
+
+        const res = await ratings.refreshPeriodicRatings({ force: false, delayMs: 0 });
+        assert.equal(res.checkedCount, 1);
+        assert.equal(res.updatedCount, 1);
+        assert.equal(res.skippedPausedCount, 1);
+        assert.deepEqual(tdFetched, ["TD Unfound Player"]);
+        assert.deepEqual(trFetched, []);
+
+        const playersAfter = ratings.load().players;
+        assert.equal(playersAfter[tdPlayerLid].tennisRecord, true);
+        assert.equal(playersAfter[tdPlayerLid].rating, 3.85);
+        assert.equal(playersAfter[tdPlayerLid].ratingProvider, "thetennisdesk");
+        assert.equal(playersAfter[trPlayerLid].tennisRecord, false);
+        assert.equal(playersAfter[trPlayerLid].lastRefreshedAt, twentyOneDaysAgo);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origTrFetch;
+        tennisDesk.fetchTennisDeskRating = origTdFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        tennisDesk.config.isEnabled = origTdEnabled;
+        ratings.setBotSocket(origBotSock);
+        ratingPacer.resetState();
+        for (const gid of [groupTd, groupTr]) {
+          const fp = namesStore.getGroupFilePath(gid);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesContent !== null) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsContent !== null) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsContent !== null) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+        if (origDeskContent !== null) fs.writeFileSync(TENNIS_DESK_FILE, origDeskContent, "utf-8");
+        else if (fs.existsSync(TENNIS_DESK_FILE)) fs.unlinkSync(TENNIS_DESK_FILE);
+        tennisDesk.config.reloadConfig();
+        if (origRecordContent !== null) fs.writeFileSync(TENNIS_RECORD_FILE, origRecordContent, "utf-8");
+        else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
+        tennisRecord.config.reloadConfig();
+      }
+    });
   });
 });

@@ -623,6 +623,7 @@ describe('playerCommands', () => {
       assert.match(res, /TennisRecord Configuration/);
       assert.match(res, /URL/);
       assert.match(res, /Timeout/);
+      assert.match(res, /Not-Found Recheck Interval/);
     });
 
     it('should display cert status via !certstatus', async () => {
@@ -632,6 +633,52 @@ describe('playerCommands', () => {
       const res = await handlePlayerCommand(sock, '!certstatus', '120363@g.us', 'Alice', '123@s.whatsapp.net');
       assert.ok(res);
       assert.match(res, /TennisRecord SSL certificate check status/);
+    });
+
+    it('should admin-update notFoundRefreshIntervalDays via !trconfig without affecting Tennis Desk', async () => {
+      const fs = require('node:fs');
+      const tennisRecordConfig = require('../lib/ratingProviders/tennisRecordConfig');
+      const tennisDeskConfig = require('../lib/ratingProviders/tennisDeskConfig');
+      const { TENNIS_RECORD_FILE } = require('../lib/paths');
+
+      const TR_GROUP = '120363403838804778@g.us';
+      const origRecordRaw = fs.existsSync(TENNIS_RECORD_FILE) ? fs.readFileSync(TENNIS_RECORD_FILE, 'utf8') : null;
+      const origTdNotFoundDays = tennisDeskConfig.getNotFoundRefreshIntervalDays();
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const metaCache = groupCommands.getGroupMetadataCache();
+      const origMetaTr = metaCache.get(TR_GROUP);
+      const trMeta = {
+        id: TR_GROUP,
+        subject: 'TR Test Group',
+        participants: [
+          { id: 'admin_tr@lid', admin: 'admin' },
+          { id: 'member_tr@lid', admin: null }
+        ]
+      };
+      const sock = {
+        groupMetadata: async () => trMeta
+      };
+
+      try {
+        groupsConfig.isSuperAdmin = () => false;
+        metaCache.set(TR_GROUP, trMeta);
+
+        const invalidRes = await handlePlayerCommand(sock, '!trconfig set notFoundRefreshIntervalDays=0', TR_GROUP, 'Admin', 'admin_tr@lid');
+        assert.match(invalidRes, /Invalid notFoundRefreshIntervalDays/);
+
+        const updatedRes = await handlePlayerCommand(sock, '!trconfig set notFoundRefreshIntervalDays=49', TR_GROUP, 'Admin', 'admin_tr@lid');
+        assert.match(updatedRes, /Updated TennisRecord configuration/);
+        assert.match(updatedRes, /49 days/);
+        assert.equal(tennisRecordConfig.getNotFoundRefreshIntervalDays(), 49);
+        assert.equal(tennisDeskConfig.getNotFoundRefreshIntervalDays(), origTdNotFoundDays);
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        if (origMetaTr) metaCache.set(TR_GROUP, origMetaTr);
+        else metaCache.delete(TR_GROUP);
+        if (origRecordRaw !== null) fs.writeFileSync(TENNIS_RECORD_FILE, origRecordRaw, 'utf8');
+        else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
+        tennisRecordConfig.reloadConfig();
+      }
     });
   });
 
@@ -666,15 +713,29 @@ describe('playerCommands', () => {
         const viewRes = await handlePlayerCommand(sock, '!tdconfig', TD_GROUP, 'Member', 'member_td@lid');
         assert.match(viewRes, /The Tennis Desk Configuration/);
         assert.match(viewRes, /Request Pacing/);
+        assert.match(viewRes, /Not-Found Recheck Interval/);
 
         const deniedRes = await handlePlayerCommand(sock, '!tdconfig set timeout=12000', TD_GROUP, 'Member', 'member_td@lid');
         assert.match(deniedRes, /Only group admins can update The Tennis Desk configuration/);
+
+        const invalidDaysRes = await handlePlayerCommand(sock, '!tdconfig set notFoundRefreshIntervalDays=0', TD_GROUP, 'Admin', 'admin_td@lid');
+        assert.match(invalidDaysRes, /Invalid notFoundRefreshIntervalDays/);
+
+        const nanDaysRes = await handlePlayerCommand(sock, '!tdconfig set notFoundRefreshIntervalDays=abc', TD_GROUP, 'Admin', 'admin_td@lid');
+        assert.match(nanDaysRes, /Invalid notFoundRefreshIntervalDays/);
 
         const updatedRes = await handlePlayerCommand(sock, '!tdconfig set minGapMs=2200', TD_GROUP, 'Admin', 'admin_td@lid');
         assert.match(updatedRes, /Updated The Tennis Desk configuration/);
         assert.match(updatedRes, /2200ms min gap/);
         assert.equal(tennisDeskConfig.getMinGapMs(), 2200);
         assert.equal(tennisRecordConfig.getTimeout(), origTrTimeout);
+
+        const origTrNotFoundDays = tennisRecordConfig.getNotFoundRefreshIntervalDays();
+        const notFoundRes = await handlePlayerCommand(sock, '!tdconfig set notFoundRefreshIntervalDays=21', TD_GROUP, 'Admin', 'admin_td@lid');
+        assert.match(notFoundRes, /Updated The Tennis Desk configuration/);
+        assert.match(notFoundRes, /21 days/);
+        assert.equal(tennisDeskConfig.getNotFoundRefreshIntervalDays(), 21);
+        assert.equal(tennisRecordConfig.getNotFoundRefreshIntervalDays(), origTrNotFoundDays);
       } finally {
         groupsConfig.isSuperAdmin = origIsSuperAdmin;
         if (origMetaTd) metaCache.set(TD_GROUP, origMetaTd);

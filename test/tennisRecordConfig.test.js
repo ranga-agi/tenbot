@@ -23,6 +23,9 @@ describe('tennisRecordConfig', () => {
     delete process.env.TENNISRECORD_TIMEOUT;
     delete process.env.TENNISRECORD_CERT_STATUS;
     delete process.env.TENNISRECORD_ENABLED;
+    delete process.env.TENNISRECORD_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNISRECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS;
+    delete process.env.TENNIS_RECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS;
 
     if (origConfigFileContent !== null) {
       fs.writeFileSync(testConfigFile, origConfigFileContent, 'utf8');
@@ -69,7 +72,10 @@ describe('tennisRecordConfig', () => {
 
   describe('configuration loading and getters', () => {
     it('should return default configuration when no overrides are set', () => {
-      const cfg = tennisRecordConfig.getConfig();
+      if (fs.existsSync(testConfigFile)) {
+        fs.unlinkSync(testConfigFile);
+      }
+      const cfg = tennisRecordConfig.reloadConfig();
       assert.ok(cfg);
       assert.equal(cfg.url, 'https://www.tennisrecord.com');
       assert.equal(cfg.searchUrl, 'https://www.tennisrecord.com/adult/search.aspx');
@@ -78,6 +84,9 @@ describe('tennisRecordConfig', () => {
       assert.equal(typeof cfg.certStatus, 'string');
       assert.equal(typeof cfg.isCertCheckSuspended, 'boolean');
       assert.equal(cfg.enabled, true);
+      assert.equal(cfg.refreshIntervalDays, 14);
+      assert.equal(cfg.notFoundRefreshIntervalDays, 35);
+      assert.equal(cfg.notFoundRefreshIntervalMs, 35 * 86400000);
       assert.equal(cfg.preferredCity, 'San Jose');
       assert.ok(Array.isArray(cfg.nearbyCities));
       assert.ok(cfg.nearbyCities.includes('santa clara'));
@@ -88,6 +97,7 @@ describe('tennisRecordConfig', () => {
       process.env.TENNISRECORD_TIMEOUT = '12000';
       process.env.TENNISRECORD_CERT_STATUS = 'strict';
       process.env.TENNISRECORD_ENABLED = 'false';
+      process.env.TENNISRECORD_NOT_FOUND_REFRESH_INTERVAL_DAYS = '60';
 
       const cfg = tennisRecordConfig.reloadConfig();
       assert.equal(cfg.url, 'https://custom-tr.example.com');
@@ -96,6 +106,8 @@ describe('tennisRecordConfig', () => {
       assert.equal(cfg.certStatus, 'active');
       assert.equal(cfg.isCertCheckSuspended, false);
       assert.equal(cfg.enabled, false);
+      assert.equal(cfg.notFoundRefreshIntervalDays, 60);
+      assert.equal(cfg.notFoundRefreshIntervalMs, 60 * 86400000);
     });
   });
 
@@ -103,20 +115,25 @@ describe('tennisRecordConfig', () => {
     it('should update configuration and save to file', () => {
       const updated = tennisRecordConfig.updateConfig({
         timeout: 9000,
-        certStatus: 'active'
+        certStatus: 'active',
+        notFoundRefreshIntervalDays: 45
       });
 
       assert.equal(updated.timeout, 9000);
       assert.equal(updated.certStatus, 'active');
+      assert.equal(updated.notFoundRefreshIntervalDays, 45);
       assert.equal(tennisRecordConfig.getTimeout(), 9000);
       assert.equal(tennisRecordConfig.getCertStatus(), 'active');
       assert.equal(tennisRecordConfig.isCertCheckSuspended(), false);
+      assert.equal(tennisRecordConfig.getNotFoundRefreshIntervalDays(), 45);
+      assert.equal(tennisRecordConfig.getNotFoundRefreshIntervalMs(), 45 * 86400000);
 
       // Verify file persistence
       assert.ok(fs.existsSync(testConfigFile));
       const parsed = JSON.parse(fs.readFileSync(testConfigFile, 'utf8'));
       assert.equal(parsed.timeout, 9000);
       assert.equal(parsed.certStatus, 'active');
+      assert.equal(parsed.notFoundRefreshIntervalDays, 45);
     });
 
     it('should toggle SSL certificate check with setCertCheckSuspended', () => {
@@ -135,6 +152,8 @@ describe('tennisRecordConfig', () => {
       assert.ok(formatted.includes('URL'));
       assert.ok(formatted.includes('SSL Cert Status'));
       assert.ok(formatted.includes('Timeout'));
+      assert.ok(formatted.includes('Not-Found Recheck Interval'));
+      assert.ok(formatted.includes('days'));
     });
   });
 
