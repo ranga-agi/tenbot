@@ -292,6 +292,9 @@ describe('Unified Leaderboard & Club Honors Infographic (!leaderboard / --text)'
       assert.match(res.svg, /#5/);
       assert.match(res.svg, /CLUB SUPERLATIVES &amp; HONORS/);
       assert.match(res.svg, /Alice &amp; Bob/);
+      // Eve only played 2 sets (<5 default), so she is marked provisional (*) in the table and explained in the footer
+      assert.match(res.svg, /0W–2L\*/);
+      assert.match(res.svg, /Provisional \(&lt;5 sets; ≥5 sets ranked first\)/);
     });
 
     it('renders clean overflow notice when more than 10 players are ranked', () => {

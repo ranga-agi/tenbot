@@ -936,21 +936,91 @@ describe('stats', () => {
       // Eve: 0-1 (4 pts, 1 set -> (4+16)/5 = 4.00)
       recordMatch("Eve", "OppE", "4-6");
 
-      const board = getLeaderboard();
-      const bob = board.find(p => p.name === "Bob");
-      const charlie = board.find(p => p.name === "Charlie");
-      const alice = board.find(p => p.name === "Alice");
-      const dave = board.find(p => p.name === "Dave");
-      const eve = board.find(p => p.name === "Eve");
+      // Pure smoothed average without minSets qualification (minSets: 0): Bob > Charlie > Alice > Dave > Eve
+      const pureBoard = getLeaderboard(null, { minSets: 0 });
+      const pureBob = pureBoard.find(p => p.name === "Bob");
+      const pureCharlie = pureBoard.find(p => p.name === "Charlie");
+      const pureAlice = pureBoard.find(p => p.name === "Alice");
+      const pureDave = pureBoard.find(p => p.name === "Dave");
+      const pureEve = pureBoard.find(p => p.name === "Eve");
 
-      assert.equal(bob.score, 8.75);
-      assert.equal(charlie.score, 7.57);
-      assert.equal(alice.score, 6.40);
-      assert.equal(dave.score, 5.13);
-      assert.equal(eve.score, 4.00);
+      assert.equal(pureBob.score, 8.75);
+      assert.equal(pureCharlie.score, 7.57);
+      assert.equal(pureAlice.score, 6.40);
+      assert.equal(pureDave.score, 5.13);
+      assert.equal(pureEve.score, 4.00);
 
-      const order = [bob, charlie, alice, dave, eve].map(p => board.indexOf(p));
-      assert.ok(order[0] < order[1] && order[1] < order[2] && order[2] < order[3] && order[3] < order[4]);
+      const pureOrder = [pureBob, pureCharlie, pureAlice, pureDave, pureEve].map(p => pureBoard.indexOf(p));
+      assert.ok(pureOrder[0] < pureOrder[1] && pureOrder[1] < pureOrder[2] && pureOrder[2] < pureOrder[3] && pureOrder[3] < pureOrder[4]);
+
+      // Default minSets=5: qualified (>=5 sets: Charlie, Dave) rank before provisional (<5 sets: Bob, Alice, Eve)
+      const defaultBoard = getLeaderboard();
+      const charlieDef = defaultBoard.find(p => p.name === "Charlie");
+      const daveDef = defaultBoard.find(p => p.name === "Dave");
+      const bobDef = defaultBoard.find(p => p.name === "Bob");
+      const aliceDef = defaultBoard.find(p => p.name === "Alice");
+      const eveDef = defaultBoard.find(p => p.name === "Eve");
+      assert.equal(charlieDef.qualified, true);
+      assert.equal(daveDef.qualified, true);
+      assert.equal(bobDef.qualified, false);
+      const defaultOrder = [charlieDef, daveDef, bobDef, aliceDef, eveDef].map(p => defaultBoard.indexOf(p));
+      assert.ok(defaultOrder[0] < defaultOrder[1] && defaultOrder[1] < defaultOrder[2] && defaultOrder[2] < defaultOrder[3] && defaultOrder[3] < defaultOrder[4]);
+    });
+
+    it("should prefer players with >= leaderboardMinSets (default 5) over high-avg 2-set players and respect per-group config", () => {
+      const GROUP_ID = '120363403838804888@g.us';
+      const scoreFile = path.join(SCORES_DIR, `${GROUP_ID}.json`);
+      const groupsConfig = require('../lib/groupsConfig');
+      const origGetCfg = groupsConfig.getGroupConfig;
+      const origGetMinSets = groupsConfig.getLeaderboardMinSets;
+
+      try {
+        resetStatsStore();
+        // Dominant 2-set player: 6-0 6-0 = 32 pts -> (32+16)/6 = 8.00 avg
+        recordMatch("TwoSetChamp", "Opp1", "6-0 6-0", { chatId: GROUP_ID });
+        // 5-set player: 3-2 -> 6-3 (13) + 6-4 (12) + 6-4 (12) + 4-6 (4) + 3-6 (3) = 44 pts -> (44+16)/9 = 6.67 avg
+        recordMatch("FiveSetRegular", "Opp2", "6-3 6-4 6-4 4-6 3-6", { chatId: GROUP_ID });
+        // 3-set player: 6-1 6-1 6-2 = 44 pts -> (44+16)/7 = 8.57 avg
+        recordMatch("ThreeSetStarter", "Opp3", "6-1 6-1 6-2", { chatId: GROUP_ID });
+
+        // 1. Default minSets = 5: FiveSetRegular (5 sets) ranks #1 ahead of Opp3 (3 sets), ThreeSetStarter (3 sets), TwoSetChamp (2 sets)
+        groupsConfig.getGroupConfig = () => ({ name: 'MinSets-Test' });
+        groupsConfig.getLeaderboardMinSets = () => 5;
+        const defBoard = getLeaderboard(GROUP_ID, { skipPrune: true });
+        assert.equal(defBoard[0].name, "FiveSetRegular");
+        assert.equal(defBoard[0].qualified, true);
+        assert.equal(defBoard[0].minSets, 5);
+        const twoSetEntry = defBoard.find(p => p.name === "TwoSetChamp");
+        assert.equal(twoSetEntry.qualified, false);
+        assert.ok(defBoard.indexOf(defBoard[0]) < defBoard.indexOf(twoSetEntry));
+
+        const defText = formatLeaderboard(GROUP_ID, { skipPrune: true });
+        assert.match(defText, /TwoSetChamp\* — \*8\.00 avg\*\n   2W–0L sets .* • Provisional \(<5 sets\)/);
+        assert.match(defText, /_Qualification: Players with ≥5 sets rank above provisional \(<5 sets\) players_/);
+
+        // 2. Per-group override leaderboardMinSet=3 promotes ThreeSetStarter (8.57 avg, 3 sets) & Opp3 ahead of TwoSetChamp (2 sets), with ThreeSetStarter > FiveSetRegular
+        groupsConfig.getGroupConfig = () => ({ name: 'MinSets-Test', leaderboardMinSet: 3 });
+        groupsConfig.getLeaderboardMinSets = () => 3;
+        const threeBoard = getLeaderboard(GROUP_ID, { skipPrune: true });
+        assert.equal(threeBoard[0].name, "ThreeSetStarter");
+        assert.equal(threeBoard[0].qualified, true);
+        assert.equal(threeBoard[1].name, "FiveSetRegular");
+        assert.equal(threeBoard[1].qualified, true);
+        assert.equal(threeBoard.find(p => p.name === "TwoSetChamp").qualified, false);
+
+        // 3. Per-group override 0 (disabled): ranks purely by smoothed average (ThreeSetStarter 8.57 > TwoSetChamp 8.00 > FiveSetRegular 6.67)
+        groupsConfig.getLeaderboardMinSets = () => 0;
+        const disabledBoard = getLeaderboard(GROUP_ID, { skipPrune: true });
+        assert.equal(disabledBoard[0].name, "ThreeSetStarter");
+        assert.equal(disabledBoard[1].name, "TwoSetChamp");
+        assert.equal(disabledBoard[2].name, "FiveSetRegular");
+        assert.equal(disabledBoard.every(p => p.qualified === true), true);
+      } finally {
+        groupsConfig.getGroupConfig = origGetCfg;
+        groupsConfig.getLeaderboardMinSets = origGetMinSets;
+        if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        resetStatsStore();
+      }
     });
 
     it("should isolate scores by group chatId", () => {
@@ -1368,10 +1438,10 @@ describe('stats', () => {
 
         groupsConfig.loadRawConfig = () => ({
           groups: {
-            [GROUP_ID]: { name: 'Top3-Test-Group' }
+            [GROUP_ID]: { name: 'Top3-Test-Group', leaderboardMinSets: 4 }
           }
         });
-        groupsConfig.getGroupConfig = () => ({ name: 'Top3-Test-Group' });
+        groupsConfig.getGroupConfig = () => ({ name: 'Top3-Test-Group', leaderboardMinSets: 4 });
         groupsConfig.isInQuietHours = () => false;
 
         try {
@@ -1403,6 +1473,12 @@ describe('stats', () => {
           // Direct formatter returns same structure
           const direct = formatMonthlyWinnersSummary(GROUP_ID, { year: 2026, month: 10, nextMonthLabel: 'December 2026', skipPrune: true });
           assert.equal(direct, winnersMsg);
+
+          // With default minSets=5, Charlie (6 sets) outranks provisional Bob (4 sets) cleanly without '0.00 avg behind'
+          const qualDirect = formatMonthlyWinnersSummary(GROUP_ID, { year: 2026, month: 10, minSets: 5, skipPrune: true });
+          assert.match(qualDirect, /🥈 \*2nd Place — Runner-Up: Charlie\*/);
+          assert.match(qualDirect, /🥉 \*3rd Place: Bob\*[\s\S]*Provisional \(<5 sets\): Ranked below qualified #2 \(Charlie\)/);
+          assert.doesNotMatch(qualDirect, /0\.00 avg behind/);
         } finally {
           groupsConfig.loadRawConfig = origLoad;
           groupsConfig.getGroupConfig = origGetCfg;

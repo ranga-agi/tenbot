@@ -29,6 +29,10 @@ const {
   parseLeaderboardScoring,
   normalizeLeaderboardScoring,
   getLeaderboardScoringMode,
+  DEFAULT_LEADERBOARD_MIN_SETS,
+  parseLeaderboardMinSets,
+  normalizeLeaderboardMinSets,
+  getLeaderboardMinSets,
   DEFAULT_RECURRING_POST_GRACE_MINUTES,
   parseRecurringPostGraceMinutes,
   normalizeRecurringPostGraceMinutes,
@@ -436,6 +440,120 @@ describe('groupsConfig', () => {
           );
           assert.match(toolResetRes, /\*Leaderboard Scoring:\* raw \(Standard\)/);
           assert.equal(getLeaderboardScoringMode(jid), "raw");
+        }
+      } finally {
+        saveRawConfig(origConfig);
+      }
+    });
+  });
+
+  describe("leaderboardMinSets in groupsConfig and groupCommands", () => {
+    it("should parse, normalize, update, format, validate, and reset leaderboardMinSets (and alias leaderboardMinSet)", async () => {
+      const origConfig = JSON.parse(JSON.stringify(loadRawConfig() || {}));
+      try {
+        assert.equal(DEFAULT_LEADERBOARD_MIN_SETS, 5);
+        assert.equal(parseLeaderboardMinSets(5), 5);
+        assert.equal(parseLeaderboardMinSets("8"), 8);
+        assert.equal(parseLeaderboardMinSets("6 sets"), 6);
+        assert.equal(parseLeaderboardMinSets("off"), 0);
+        assert.equal(parseLeaderboardMinSets("disabled"), 0);
+        assert.equal(parseLeaderboardMinSets(0), 0);
+        assert.equal(parseLeaderboardMinSets("default"), null);
+        assert.equal(parseLeaderboardMinSets("reset"), null);
+        assert.equal(parseLeaderboardMinSets(null), null);
+        assert.equal(parseLeaderboardMinSets(-1), undefined);
+        assert.equal(parseLeaderboardMinSets(105), undefined);
+        assert.equal(parseLeaderboardMinSets(2.5), undefined);
+        assert.equal(parseLeaderboardMinSets("bogus"), undefined);
+        assert.equal(normalizeLeaderboardMinSets("bogus", 5), 5);
+
+        const jid = getGroupJid("Bot-testing");
+        assert.equal(getLeaderboardMinSets(jid), 5);
+        assert.equal(getGroupConfig(jid).leaderboardMinSets, 5);
+        assert.match(formatGroupConfig("Bot-testing"), /\*Leaderboard Min Sets:\* 5 sets \(Default\)/);
+
+        const cfgWithDefaults = JSON.parse(JSON.stringify(loadRawConfig() || {}));
+        cfgWithDefaults.defaults = cfgWithDefaults.defaults || { sport: "tennis", courtBookingEnabled: true };
+        saveRawConfig(cfgWithDefaults);
+        assert.match(formatAllGroupsConfig(), /• Leaderboard Min Sets: 5 sets \(Default\)/);
+
+        cfgWithDefaults.defaults.leaderboardMinSet = 6;
+        saveRawConfig(cfgWithDefaults);
+        assert.equal(getLeaderboardMinSets(jid), 6);
+        assert.match(formatAllGroupsConfig(), /• Leaderboard Min Sets: 6 sets/);
+
+        delete cfgWithDefaults.defaults.leaderboardMinSet;
+        if (!origConfig.defaults) delete cfgWithDefaults.defaults;
+        saveRawConfig(cfgWithDefaults);
+        assert.equal(getLeaderboardMinSets(jid), 5);
+
+        const updatedViaAlias = updateGroupConfig("Bot-testing", { leaderboardMinSet: 8 });
+        assert.equal(updatedViaAlias.leaderboardMinSets, 8);
+        assert.equal(updatedViaAlias.leaderboardMinSet, undefined);
+        assert.equal(getLeaderboardMinSets(jid), 8);
+        assert.equal(getGroupConfig(jid).leaderboardMinSets, 8);
+        assert.match(formatGroupConfig("Bot-testing"), /\*Leaderboard Min Sets:\* 8 sets/);
+
+        const disabledRes = updateGroupConfig("Bot-testing", { leaderboardMinSets: "off" });
+        assert.equal(disabledRes.leaderboardMinSets, 0);
+        assert.equal(getLeaderboardMinSets(jid), 0);
+        assert.match(formatGroupConfig("Bot-testing"), /\*Leaderboard Min Sets:\* 0 \(Disabled\)/);
+
+        assert.throws(
+          () => updateGroupConfig("Bot-testing", { leaderboardMinSets: -3 }),
+          /Invalid leaderboard minimum sets/
+        );
+
+        const resetRes = updateGroupConfig("Bot-testing", { leaderboardMinSets: "default" });
+        assert.equal(resetRes.leaderboardMinSets, undefined);
+        assert.equal(getLeaderboardMinSets(jid), 5);
+
+        const tempJid = "99999999999998@g.us";
+        const added = addGroup(tempJid, { name: "Temp MinSets Group", leaderboardMinSet: 3 });
+        assert.equal(added.name, "Temp MinSets Group");
+        assert.equal(added.leaderboardMinSets, 3);
+        assert.equal(getLeaderboardMinSets(tempJid), 3);
+        removeGroup(tempJid);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand(
+            {},
+            "!setgroupconfig Bot-testing leaderboardMinSet=7",
+            "dm@s.whatsapp.net",
+            superJid
+          );
+          assert.match(cmdRes, /\*Leaderboard Min Sets:\* 7 sets/);
+          assert.equal(getLeaderboardMinSets(jid), 7);
+
+          const badCmdRes = await handleGroupCommand(
+            {},
+            "!setgroupconfig Bot-testing leaderboardMinSets=bad",
+            "dm@s.whatsapp.net",
+            superJid
+          );
+          assert.match(badCmdRes, /Invalid leaderboard minimum sets/);
+
+          const toolRes = await executeGroupTool(
+            {},
+            "update_group_config",
+            { jidOrName: "Bot-testing", leaderboardMinSets: 4 },
+            superJid,
+            "dm@s.whatsapp.net"
+          );
+          assert.match(toolRes, /\*Leaderboard Min Sets:\* 4 sets/);
+          assert.equal(getLeaderboardMinSets(jid), 4);
+
+          const toolResetRes = await executeGroupTool(
+            {},
+            "update_group_config",
+            { jidOrName: "Bot-testing", leaderboardMinSets: "default" },
+            superJid,
+            "dm@s.whatsapp.net"
+          );
+          assert.match(toolResetRes, /\*Leaderboard Min Sets:\* 5 sets \(Default\)/);
+          assert.equal(getLeaderboardMinSets(jid), 5);
         }
       } finally {
         saveRawConfig(origConfig);
