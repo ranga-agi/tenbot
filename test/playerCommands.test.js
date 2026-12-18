@@ -72,11 +72,90 @@ describe('playerCommands', () => {
 
       const res2 = parseFullNameCommand('!fullname John = Johnathan Smith');
       assert.deepEqual(res2, { name: 'John', fullName: 'Johnathan Smith' });
+
+      const resTwoWord = parseFullNameCommand('!setfullname John D = Jonathan Doe');
+      assert.deepEqual(resTwoWord, { name: 'John D', fullName: 'Jonathan Doe' });
+
+      const resQuoted = parseFullNameCommand('!setfullname "John D" = "Jonathan Doe"');
+      assert.deepEqual(resQuoted, { name: 'John D', fullName: 'Jonathan Doe' });
     });
 
     it('should parse command for sender when only full name provided', () => {
       const res = parseFullNameCommand('!fullname Johnathan Smith', 'John');
       assert.deepEqual(res, { name: 'John', fullName: 'Johnathan Smith' });
+    });
+
+    it('handles two-word WhatsApp names (including NBSP), @mentions, and avoids creating bogus entries when unmatched', async () => {
+      const fs = require('node:fs');
+      const { GROUPS_FILE } = require('../lib/paths');
+      const origNamesRaw = fs.existsSync(namesStore.NAMES_FILE) ? fs.readFileSync(namesStore.NAMES_FILE, 'utf8') : null;
+      const origRatingsRaw = fs.existsSync(ratings.RATINGS_FILE) ? fs.readFileSync(ratings.RATINGS_FILE, 'utf8') : null;
+      const origGroupsRaw = fs.existsSync(GROUPS_FILE) ? fs.readFileSync(GROUPS_FILE, 'utf8') : null;
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const groupId = '120363403838804888@g.us';
+      const adminLid = '888000000001@lid';
+      const johnLid = '888000000002@lid';
+      const sock = {
+        groupMetadata: async () => ({
+          id: groupId,
+          participants: [
+            { id: '14085558001@s.whatsapp.net', lid: adminLid, admin: 'admin' },
+            { id: '14085558002@s.whatsapp.net', lid: johnLid, admin: null }
+          ]
+        })
+      };
+
+      try {
+        groupsConfig.isSuperAdmin = () => false;
+        groupsConfig.saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: false, tennisRecordEnabled: false },
+          groups: { [groupId]: { name: 'FullName Test Group', courtBookingEnabled: false, tennisRecordEnabled: false } }
+        });
+        namesStore.save({
+          [adminLid]: { name: 'Admin', fullName: 'Admin', groups: [groupId] },
+          // Simulate non-breaking space + double space from WhatsApp contact name
+          [johnLid]: { name: 'John\u00A0 D', fullName: 'John\u00A0 D', pn: '14085558002@s.whatsapp.net', groups: [groupId] }
+        });
+        namesStore.setGroupMembers(groupId, [
+          { id: '14085558001@s.whatsapp.net', lid: adminLid, name: 'Admin' },
+          { id: '14085558002@s.whatsapp.net', lid: johnLid, name: 'John\u00A0 D' }
+        ]);
+
+        const resTwoWord = await handlePlayerCommand(sock, '!setfullname John D = Jonathan Doe', groupId, 'Admin', adminLid);
+        assert.match(resTwoWord, /Updated full name for "John\u00A0 D" to "Jonathan Doe"/);
+        assert.equal(namesStore.getFullName(johnLid), 'Jonathan Doe');
+        assert.equal(namesStore.load()['John D'], undefined);
+
+        const resMention = await handlePlayerCommand(
+          sock,
+          '!setfullname @John D = Johnny Doe',
+          groupId,
+          'Admin',
+          adminLid,
+          null,
+          new Map(),
+          { mentionedJids: [johnLid] }
+        );
+        assert.match(resMention, /Updated full name for "John\u00A0 D" to "Johnny Doe"/);
+        assert.equal(namesStore.getFullName(johnLid), 'Johnny Doe');
+
+        const resUnmatched = await handlePlayerCommand(sock, '!setfullname Unknown TwoWord = Ghost Player', groupId, 'Admin', adminLid);
+        assert.match(resUnmatched, /No registered player matching "Unknown TwoWord" was found/);
+        assert.equal(namesStore.load()['Unknown TwoWord'], undefined);
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        const gp = namesStore.getGroupFilePath(groupId);
+        if (gp && fs.existsSync(gp)) fs.unlinkSync(gp);
+        if (origNamesRaw !== null) fs.writeFileSync(namesStore.NAMES_FILE, origNamesRaw, 'utf8');
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsRaw !== null) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsRaw, 'utf8');
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsRaw !== null) fs.writeFileSync(GROUPS_FILE, origGroupsRaw, 'utf8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
     });
   });
 
