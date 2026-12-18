@@ -1161,6 +1161,189 @@ async function handleEditedMessage(sock, msg, editDetails, groupName, msgStore =
   }
 }
 
+async function handleIncomingPollCreation(sock, msg, pollCreationArg = null, deps = {}) {
+  const pollsMap = deps.activePolls || activePolls;
+  const msgStore = deps.messageStore || messageStore;
+  const latestPollMap = deps.latestPollIdByChat || latestPollIdByChat;
+  const persist = deps.persistPolls || persistPolls;
+  const pollCmds = deps.pollCommands || pollCommands;
+  const pollCtx = deps.pollContext || getPollContext();
+  const names = deps.namesStore || namesStore;
+  const ratingsMod = deps.ratings || ratings;
+  const interpretManual = deps.interpretManualPollWithLLM || pollCmds.interpretManualPollWithLLM;
+
+  const remoteJid = msg?.key?.remoteJid;
+  const pollId = msg?.key?.id;
+  if (!remoteJid || !pollId) return false;
+
+  const content = pollCreationArg ? null : normalizeMessageContent(msg.message);
+  const pollCreation = pollCreationArg || content?.pollCreationMessage || content?.pollCreationMessageV2 || content?.pollCreationMessageV3;
+  if (!pollCreation) return false;
+
+  const setPollMessage = () => {
+    if (msgStore && msg.message) {
+      msgStore.set(storeKey(remoteJid, pollId), msg.message);
+    }
+  };
+
+  const isBotPending = () =>
+    typeof pollCmds.isPendingBotPollId === 'function' && pollCmds.isPendingBotPollId(pollId);
+
+  // Never treat bot-sent polls (fromMe or currently pending send/ACK) as user-created manual polls
+  if (msg.key?.fromMe) {
+    setPollMessage();
+    return false;
+  }
+
+  if (pollsMap.has(pollId) || isBotPending()) {
+    setPollMessage();
+    return false;
+  }
+
+  const pollName = pollCreation.name || 'Match Poll';
+  if (pollCmds.hasSimulationPrefix && pollCmds.hasSimulationPrefix(pollName)) {
+    console.log(`[poll] Ignored manual poll with simulation prefix: ${pollId} ("${pollName}") in ${remoteJid}`);
+    return false;
+  }
+
+  const options = (pollCreation.options || []).map((o) => o.optionName);
+  const creatorName = msg.pushName || (msg.key.participant ? nameFor(msg.key.participant) : 'Someone');
+  const creatorJid = msg.key.participant || remoteJid || null;
+
+  const interpretation = await interpretManual(pollName, options, creatorName, remoteJid);
+  if (!interpretation?.isMatchScheduling) {
+    console.log(`[poll] LLM interpreted poll ${pollId} ("${pollName}") as non-match scheduling in ${remoteJid}. Ignoring.`);
+    return false;
+  }
+
+  // Re-check after awaiting the LLM in case the bot finished creating/registering this poll meanwhile
+  if (pollsMap.has(pollId) || isBotPending()) {
+    console.log(`[poll] Skipping manual tracking for poll ${pollId} in ${remoteJid}: already tracked or pending bot poll.`);
+    setPollMessage();
+    return false;
+  }
+
+  setPollMessage();
+
+  const hasExplicitDayInPollTitle = /\b(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(pollName);
+  const hasTimeSpecified = Boolean(interpretation.timeWord) || pollCmds.hasTimeSpecifiedInTitle(pollName);
+  const effectiveDayWord = interpretation.dayWord || pollCmds.getPollDayWord({ name: pollName, when: interpretation.when }) || null;
+  const effectiveTimeWord = hasTimeSpecified ? (interpretation.timeWord || null) : null;
+  const playAt = hasTimeSpecified ? resolvePlayDateTime(effectiveDayWord, effectiveTimeWord) : null;
+  const sjNow = getSanJoseNow();
+  const playParts = playAt ? getSanJoseParts(playAt) : null;
+  const nowParts = getSanJoseParts(sjNow);
+  const isTomorrow = playParts ? (playParts.day !== nowParts.day || playParts.month !== nowParts.month) : false;
+
+  let resolvedWhen = interpretation.when || pollName;
+  if (isTomorrow && !hasExplicitDayInPollTitle) {
+    if (resolvedWhen && !/\b(today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(resolvedWhen)) {
+      resolvedWhen = `Tomorrow ${resolvedWhen}`;
+    } else if (effectiveTimeWord && !/\b(today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(resolvedWhen)) {
+      resolvedWhen = `Tomorrow ${effectiveTimeWord}`;
+    } else if (!resolvedWhen) {
+      resolvedWhen = 'Tomorrow';
+    }
+  }
+
+  const pollType = interpretation.type || (options.some((opt) => /^yes$/i.test(opt.trim())) ? 'opt_in' : 'manual');
+  const extractedNamedPlayers = pollCmds.extractNamedPlayersFromTitle ? pollCmds.extractNamedPlayersFromTitle(pollName, creatorName, remoteJid) : [];
+  const llmNamed = Array.isArray(interpretation.namedPlayers) ? interpretation.namedPlayers : [];
+  const combinedNamed = [...extractedNamedPlayers];
+  for (const p of llmNamed) {
+    const match = names.findIdByNameOrAlias(p, remoteJid);
+    const resolved = match ? (match.entry.name || match.entry.fullName) : p;
+    if (!combinedNamed.some((existing) => ratingsMod.keyFor(existing) === ratingsMod.keyFor(resolved))) {
+      combinedNamed.push(resolved);
+    }
+  }
+
+  const firstSlotNum = pollCmds.getFirstSlotNumber ? pollCmds.getFirstSlotNumber(options) : null;
+  let naturalPollSize = interpretation.size;
+  if (typeof naturalPollSize !== 'number') {
+    if (pollType === 'opt_in') {
+      naturalPollSize = null;
+    } else if (firstSlotNum && firstSlotNum > 1) {
+      naturalPollSize = (firstSlotNum - 1) + options.length;
+    } else if (combinedNamed.length > 0 && options.length > 0) {
+      naturalPollSize = combinedNamed.length + options.length;
+    } else {
+      naturalPollSize = options.length > 0 ? options.length : null;
+    }
+  }
+  const pollSize = naturalPollSize;
+  const initialManualHours = playAt ? ((playAt.getTime() - Date.now()) / (60 * 60 * 1000)) : 0;
+  const manualSentReminders = playAt
+    ? [1, 2, 4, 8, 16, 24, 32, 64].filter((h) => h > initialManualHours && h > 1)
+    : (effectiveDayWord ? [] : [1, 2, 4, 8, 16, 24, 32, 64]);
+
+  pollsMap.set(pollId, {
+    remoteJid,
+    name: pollName,
+    options,
+    size: pollSize,
+    type: pollType,
+    when: resolvedWhen,
+    dayWord: effectiveDayWord,
+    playAt: playAt ? playAt.toISOString() : null,
+    hasTimeInTitle: hasTimeSpecified,
+    createdAt: new Date().toISOString(),
+    status: 'active',
+    isManual: true,
+    lineupGeneration: 'manual',
+    namedPlayers: combinedNamed,
+    slotCheck: Boolean(interpretation.slotCheck),
+    creator: { name: creatorName, jid: creatorJid },
+    lastConflictSignature: null,
+    voteBuffer: new Map(),
+    lastPlayers: null,
+    sentReminders: manualSentReminders,
+    courtReleaseWarningsSent: [],
+    courtReleasesDone: [],
+    releasedCourts: []
+  });
+  latestPollMap.set(remoteJid, pollId);
+  persist();
+  await pollCmds.flushPendingPollVotes(pollId, sock, pollCtx);
+
+  if (creatorName && !ratingsMod.isPlaceholder(creatorName) && !GENERIC_NAMES.has(ratingsMod.keyFor(creatorName))) {
+    const creatorLid = creatorJid ? names.resolveCanonicalId(creatorJid) : null;
+    ratingsMod.ensureRated([{
+      name: creatorName,
+      jid: creatorJid,
+      lid: creatorLid && creatorLid.endsWith('@lid') ? creatorLid : null
+    }]).catch(() => {});
+  }
+  for (const p of combinedNamed) {
+    if (p && !ratingsMod.isPlaceholder(p) && !GENERIC_NAMES.has(ratingsMod.keyFor(p))) {
+      const match = names.findIdByNameOrAlias(p, remoteJid);
+      const pLid = match?.id?.endsWith('@lid') ? match.id : null;
+      const pPn = match?.entry?.pn || (match?.id?.endsWith('@s.whatsapp.net') ? match.id : null);
+      ratingsMod.ensureRated([{
+        name: p,
+        jid: pPn || (pLid ? pLid.replace('@lid', '@s.whatsapp.net') : null),
+        lid: pLid
+      }]).catch(() => {});
+    }
+  }
+  console.log(`[poll] LLM verified & passively tracking manually-created match poll ${pollId} ("${pollName}", when: "${resolvedWhen}", type: ${pollType}, size: ${pollSize}) by ${creatorName} in ${remoteJid}`);
+
+  if (msg?.key && sock) {
+    try {
+      await sock.sendMessage(remoteJid, {
+        react: {
+          text: '🤖',
+          key: msg.key
+        }
+      });
+      console.log(`[poll] Added 🤖 reaction to tracked manual poll ${pollId} in ${remoteJid}`);
+    } catch (err) {
+      console.error('[poll] Failed to add 🤖 reaction to manual poll:', err.message);
+    }
+  }
+  return true;
+}
+
 async function handleMessage(sock, msg, groupName) {
   if (!msg.message || msg.key.fromMe) return;
 
@@ -1668,145 +1851,8 @@ async function startBot() {
       // Poll creation message detection
       const pollCreation = content?.pollCreationMessage || content?.pollCreationMessageV2 || content?.pollCreationMessageV3;
       if (pollCreation) {
-        const pollId = msg.key.id;
-
-        if (!activePolls.has(pollId)) {
-          const pollName = pollCreation.name || 'Match Poll';
-          if (pollCommands.hasSimulationPrefix && pollCommands.hasSimulationPrefix(pollName)) {
-            console.log(`[poll] Ignored manual poll with simulation prefix: ${pollId} ("${pollName}") in ${remoteJid}`);
-            continue;
-          }
-          const options = (pollCreation.options || []).map((o) => o.optionName);
-          const creatorName = msg.pushName || (msg.key.participant ? nameFor(msg.key.participant) : 'Someone');
-          const creatorJid = msg.key.participant || remoteJid || null;
-
-          const interpretation = await pollCommands.interpretManualPollWithLLM(pollName, options, creatorName, remoteJid);
-          if (!interpretation.isMatchScheduling) {
-            console.log(`[poll] LLM interpreted poll ${pollId} ("${pollName}") as non-match scheduling in ${remoteJid}. Ignoring.`);
-            continue;
-          }
-
-          messageStore.set(storeKey(remoteJid, pollId), msg.message);
-
-          const hasExplicitDayInPollTitle = /\b(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(pollName);
-          const hasTimeSpecified = Boolean(interpretation.timeWord) || pollCommands.hasTimeSpecifiedInTitle(pollName);
-          const effectiveDayWord = interpretation.dayWord || pollCommands.getPollDayWord({ name: pollName, when: interpretation.when }) || null;
-          const effectiveTimeWord = hasTimeSpecified ? (interpretation.timeWord || null) : null;
-          const playAt = hasTimeSpecified ? resolvePlayDateTime(effectiveDayWord, effectiveTimeWord) : null;
-          const sjNow = getSanJoseNow();
-          const playParts = playAt ? getSanJoseParts(playAt) : null;
-          const nowParts = getSanJoseParts(sjNow);
-          const isTomorrow = playParts ? (playParts.day !== nowParts.day || playParts.month !== nowParts.month) : false;
-
-          let resolvedWhen = interpretation.when || pollName;
-          if (isTomorrow && !hasExplicitDayInPollTitle) {
-            if (resolvedWhen && !/\b(today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(resolvedWhen)) {
-              resolvedWhen = `Tomorrow ${resolvedWhen}`;
-            } else if (effectiveTimeWord && !/\b(today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i.test(resolvedWhen)) {
-              resolvedWhen = `Tomorrow ${effectiveTimeWord}`;
-            } else if (!resolvedWhen) {
-              resolvedWhen = 'Tomorrow';
-            }
-          }
-
-          const pollType = interpretation.type || (options.some((opt) => /^yes$/i.test(opt.trim())) ? 'opt_in' : 'manual');
-          const extractedNamedPlayers = pollCommands.extractNamedPlayersFromTitle ? pollCommands.extractNamedPlayersFromTitle(pollName, creatorName, remoteJid) : [];
-          const llmNamed = Array.isArray(interpretation.namedPlayers) ? interpretation.namedPlayers : [];
-          const combinedNamed = [...extractedNamedPlayers];
-          for (const p of llmNamed) {
-            const match = namesStore.findIdByNameOrAlias(p, remoteJid);
-            const resolved = match ? (match.entry.name || match.entry.fullName) : p;
-            if (!combinedNamed.some((existing) => ratings.keyFor(existing) === ratings.keyFor(resolved))) {
-              combinedNamed.push(resolved);
-            }
-          }
-
-          const firstSlotNum = pollCommands.getFirstSlotNumber ? pollCommands.getFirstSlotNumber(options) : null;
-          let naturalPollSize = interpretation.size;
-          if (typeof naturalPollSize !== 'number') {
-            if (pollType === 'opt_in') {
-              naturalPollSize = null;
-            } else if (firstSlotNum && firstSlotNum > 1) {
-              naturalPollSize = (firstSlotNum - 1) + options.length;
-            } else if (combinedNamed.length > 0 && options.length > 0) {
-              naturalPollSize = combinedNamed.length + options.length;
-            } else {
-              naturalPollSize = options.length > 0 ? options.length : null;
-            }
-          }
-          const pollSize = naturalPollSize;
-          const initialManualHours = playAt ? ((playAt.getTime() - Date.now()) / (60 * 60 * 1000)) : 0;
-          const manualSentReminders = playAt
-            ? [1, 2, 4, 8, 16, 24, 32, 64].filter((h) => h > initialManualHours && h > 1)
-            : (effectiveDayWord ? [] : [1, 2, 4, 8, 16, 24, 32, 64]);
-
-          activePolls.set(pollId, {
-            remoteJid,
-            name: pollName,
-            options,
-            size: pollSize,
-            type: pollType,
-            when: resolvedWhen,
-            dayWord: effectiveDayWord,
-            playAt: playAt ? playAt.toISOString() : null,
-            hasTimeInTitle: hasTimeSpecified,
-            createdAt: new Date().toISOString(),
-            status: 'active',
-            isManual: true,
-            lineupGeneration: 'manual',
-            namedPlayers: combinedNamed,
-            slotCheck: Boolean(interpretation.slotCheck),
-            creator: { name: creatorName, jid: creatorJid },
-            lastConflictSignature: null,
-            voteBuffer: new Map(),
-            lastPlayers: null,
-            sentReminders: manualSentReminders,
-            courtReleaseWarningsSent: [],
-            courtReleasesDone: [],
-            releasedCourts: []
-          });
-          latestPollIdByChat.set(remoteJid, pollId);
-          persistPolls();
-          await pollCommands.flushPendingPollVotes(pollId, sock, getPollContext());
-
-          if (creatorName && !ratings.isPlaceholder(creatorName) && !GENERIC_NAMES.has(ratings.keyFor(creatorName))) {
-            const creatorLid = creatorJid ? namesStore.resolveCanonicalId(creatorJid) : null;
-            ratings.ensureRated([{
-              name: creatorName,
-              jid: creatorJid,
-              lid: creatorLid && creatorLid.endsWith('@lid') ? creatorLid : null
-            }]).catch(() => {});
-          }
-          for (const p of combinedNamed) {
-            if (p && !ratings.isPlaceholder(p) && !GENERIC_NAMES.has(ratings.keyFor(p))) {
-              const match = namesStore.findIdByNameOrAlias(p, remoteJid);
-              const pLid = match?.id?.endsWith('@lid') ? match.id : null;
-              const pPn = match?.entry?.pn || (match?.id?.endsWith('@s.whatsapp.net') ? match.id : null);
-              ratings.ensureRated([{
-                name: p,
-                jid: pPn || (pLid ? pLid.replace('@lid', '@s.whatsapp.net') : null),
-                lid: pLid
-              }]).catch(() => {});
-            }
-          }
-          console.log(`[poll] LLM verified & passively tracking manually-created match poll ${pollId} ("${pollName}", when: "${resolvedWhen}", type: ${pollType}, size: ${pollSize}) by ${creatorName} in ${remoteJid}`);
-
-          if (msg?.key && sock) {
-            try {
-              await sock.sendMessage(remoteJid, {
-                react: {
-                  text: '🤖',
-                  key: msg.key
-                }
-              });
-              console.log(`[poll] Added 🤖 reaction to tracked manual poll ${pollId} in ${remoteJid}`);
-            } catch (err) {
-              console.error('[poll] Failed to add 🤖 reaction to manual poll:', err.message);
-            }
-          }
-        } else {
-          messageStore.set(storeKey(remoteJid, pollId), msg.message);
-        }
+        await handleIncomingPollCreation(sock, msg, pollCreation);
+        continue;
       }
 
       // Poll vote event
@@ -2023,6 +2069,7 @@ module.exports = {
   handleDirectPollCreation: (sock, chatId, sender, msg, parsed, opts) =>
     pollCommands.handleDirectPollCreation(sock, chatId, sender, msg, parsed, opts, getPollContext()),
   handleMessage,
+  handleIncomingPollCreation,
   handleEditedMessage,
   getEditedMessageDetails,
   decryptMessageEdit,

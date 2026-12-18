@@ -10,7 +10,7 @@ const recurringPollsModule = require('../lib/recurringPolls');
 const groupsConfig = require('../lib/groupsConfig');
 const anthropic = require('../lib/anthropic');
 const llmRateLimit = require('../lib/llmRateLimit');
-const { getResponse } = require('../index');
+const { getResponse, handleIncomingPollCreation } = require('../index');
 
 function createMockWsSock({
   ackMode = 'auto', // 'auto' | 'fast' | 'error' | 'timeout' | 'close'
@@ -984,6 +984,179 @@ describe('WhatsApp Socket Reliability & Poll Separation', () => {
         lineupCommands.checkCourtCancellationWithLLM = origCheckCancel;
         lineupCommands.parseLineupWithLLM = origParseLineup;
       }
+    });
+  });
+
+  describe('Incoming pollCreationMessage race protection', () => {
+    it('never overwrites a recurring multi-time poll with isManual=true when messages.upsert fires during ACK wait', async () => {
+      const groupJid = '120363499999999999@g.us';
+      const ctx = createContext({
+        ackTimeoutMs: 500,
+        pinDelayMs: 0,
+        unpinGapMs: 0,
+        postReplaceGapMs: 0
+      });
+      ctx.recurringPolls.set('rec_multi_1', {
+        id: 'rec_multi_1',
+        remoteJid: groupJid,
+        enabled: true,
+        title: 'Evening / Morning Play',
+        lineupGeneration: 'filled'
+      });
+
+      let upsertPromise = null;
+      let llmCalls = 0;
+      const sock = createMockWsSock({
+        ackMode: 'auto',
+        sendDelayMs: 2,
+        ackDelayMs: 35,
+        onSendComplete: ({ jid, content, sent }) => {
+          if (!content?.poll) return;
+          // Simulate Baileys emitting messages.upsert for the bot-sent poll BEFORE the ACK resolves
+          upsertPromise = handleIncomingPollCreation(
+            sock,
+            {
+              key: { remoteJid: jid, id: sent.key.id, fromMe: true },
+              message: sent.message
+            },
+            sent.message.pollCreationMessage,
+            {
+              activePolls: ctx.activePolls,
+              messageStore: ctx.messageStore,
+              latestPollIdByChat: ctx.latestPollIdByChat,
+              persistPolls: ctx.persistPolls,
+              pollContext: ctx,
+              interpretManualPollWithLLM: async () => {
+                llmCalls += 1;
+                return { isMatchScheduling: true, type: 'manual', when: 'Today 6:00 PM' };
+              }
+            }
+          );
+        }
+      });
+
+      const res = await pollCommands.createMultiTimePoll({
+        sock,
+        remoteJid: groupJid,
+        effectiveConfigJid: groupJid,
+        timeSlotsInput: [
+          { dayWord: 'today', timeWord: '6:00 PM' },
+          { dayWord: 'tomorrow', timeWord: '9:00 AM' }
+        ],
+        isRecurring: true,
+        scheduleId: 'rec_multi_1',
+        effectiveLineupGen: 'filled',
+        context: ctx
+      });
+
+      assert.equal(res.err, null);
+      assert.ok(upsertPromise, 'Expected messages.upsert hook to fire during send');
+      const manualTracked = await upsertPromise;
+      assert.equal(manualTracked, false);
+      assert.equal(llmCalls, 0);
+      assert.equal(sock.sent.filter((s) => s.content?.react?.text === '🤖').length, 0);
+
+      const state = ctx.activePolls.get(res.pollId);
+      assert.ok(state);
+      assert.equal(state.isManual, false);
+      assert.equal(state.isRecurring, true);
+      assert.equal(state.scheduleId, 'rec_multi_1');
+      assert.equal(state.type, 'multi_time');
+      assert.equal(pollCommands.isPendingBotPollId(res.pollId), false);
+    });
+
+    it('prevents slow manual LLM interpretation from clobbering activePolls and still tracks true user manual polls', async () => {
+      const groupJid = '120363499999999998@g.us';
+      const ctx = createContext();
+      const sock = createMockWsSock({ ackMode: 'auto', sendDelayMs: 2, ackDelayMs: 5 });
+
+      // 1. Even if an async LLM call started before activePolls was populated, re-check prevents overwrite
+      const racePollId = 'race_multi_poll_id';
+      let llmStartedResolve;
+      const llmStarted = new Promise((r) => { llmStartedResolve = r; });
+      let releaseLlm;
+      const llmGate = new Promise((r) => { releaseLlm = r; });
+
+      const racePromise = handleIncomingPollCreation(
+        sock,
+        {
+          key: { remoteJid: groupJid, id: racePollId, fromMe: false, participant: 'alice@s.whatsapp.net' },
+          pushName: 'Alice',
+          message: {
+            pollCreationMessage: {
+              name: 'Today / Tomorrow (Vote for time(s))',
+              options: [{ optionName: 'Today 6:00 PM' }, { optionName: 'Tomorrow 9:00 AM' }]
+            }
+          }
+        },
+        null,
+        {
+          activePolls: ctx.activePolls,
+          messageStore: ctx.messageStore,
+          latestPollIdByChat: ctx.latestPollIdByChat,
+          persistPolls: ctx.persistPolls,
+          pollContext: ctx,
+          interpretManualPollWithLLM: async () => {
+            llmStartedResolve();
+            await llmGate;
+            return { isMatchScheduling: true, type: 'manual', when: 'Today 6:00 PM' };
+          }
+        }
+      );
+
+      await llmStarted;
+      // Recurring poll finishes registering while LLM call is in flight
+      ctx.activePolls.set(racePollId, {
+        remoteJid: groupJid,
+        type: 'multi_time',
+        status: 'active',
+        isManual: false,
+        isRecurring: true,
+        scheduleId: 'rec_multi_2'
+      });
+      releaseLlm();
+
+      const overwritten = await racePromise;
+      assert.equal(overwritten, false);
+      assert.equal(ctx.activePolls.get(racePollId).isManual, false);
+      assert.equal(ctx.activePolls.get(racePollId).scheduleId, 'rec_multi_2');
+      assert.equal(sock.sent.filter((s) => s.content?.react?.text === '🤖').length, 0);
+
+      // 2. A genuine user-created manual poll (fromMe=false, not in activePolls or pending) is still tracked
+      const manualPollId = 'user_manual_poll_1';
+      const tracked = await handleIncomingPollCreation(
+        sock,
+        {
+          key: { remoteJid: groupJid, id: manualPollId, fromMe: false, participant: 'alice@s.whatsapp.net' },
+          pushName: 'Alice',
+          message: {
+            pollCreationMessage: {
+              name: 'Doubles Tomorrow 7pm',
+              options: [{ optionName: 'Player 1' }, { optionName: 'Player 2' }, { optionName: 'Player 3' }, { optionName: 'Player 4' }]
+            }
+          }
+        },
+        null,
+        {
+          activePolls: ctx.activePolls,
+          messageStore: ctx.messageStore,
+          latestPollIdByChat: ctx.latestPollIdByChat,
+          persistPolls: ctx.persistPolls,
+          pollContext: ctx,
+          interpretManualPollWithLLM: async () => ({
+            isMatchScheduling: true,
+            type: 'manual',
+            size: 4,
+            when: 'Tomorrow 7pm',
+            dayWord: 'tomorrow',
+            timeWord: '7:00 PM'
+          })
+        }
+      );
+
+      assert.equal(tracked, true);
+      assert.equal(ctx.activePolls.get(manualPollId).isManual, true);
+      assert.equal(sock.sent.filter((s) => s.content?.react?.text === '🤖').length, 1);
     });
   });
 });
