@@ -6,7 +6,8 @@ const recurringCommands = require('../lib/commands/recurringCommands');
 const pollCommands = require('../lib/commands/poll');
 const scvcc = require('../lib/scvcc');
 const groupsConfig = require('../lib/groupsConfig');
-const tennisrecord = require('../lib/tennisrecord');
+const tennisrecord = require('../lib/ratingProviders/tennisRecord');
+const tennisDesk = require('../lib/ratingProviders/tennisDesk');
 
 describe('overrideRecurringPollSlots', () => {
   describe('extractOverrideSlotsArgs', () => {
@@ -434,6 +435,8 @@ describe('overrideRecurringPollSlots', () => {
       recurringPollsModule.detectManualPlayerBookings = async () => [];
       const origFetchRating = tennisrecord.fetchTennisRecordRating;
       tennisrecord.fetchTennisRecordRating = async () => ({ rating: 3.5, location: "San Jose, CA" });
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
+      tennisDesk.fetchTennisDeskRating = async () => ({ success: true, tennisRecord: true, provider: "thetennisdesk", rating: 3.5, profileUrl: "https://thetennisdesk.com/p/1", location: "San Jose (South Bay)" });
 
       let bookCalledCount = 0;
       scvcc.bookCourt = async (params) => {
@@ -488,6 +491,7 @@ describe('overrideRecurringPollSlots', () => {
         scvcc.bookCourt = origBookCourt;
         recurringPollsModule.detectManualPlayerBookings = origDetect;
         tennisrecord.fetchTennisRecordRating = origFetchRating;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
       }
     });
   });

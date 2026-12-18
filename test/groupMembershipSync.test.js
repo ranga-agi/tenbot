@@ -1,7 +1,9 @@
 const { describe, it, before, beforeEach, after } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
-const tennisRecord = require('../lib/tennisRecord');
+const tennisRecord = require('../lib/ratingProviders/tennisRecord');
+const tennisDesk = require('../lib/ratingProviders/tennisDesk');
+const ratingPacer = require('../lib/ratingProviders/ratingPacer');
 const assert = require('node:assert/strict');
 const namesStore = require('../lib/names');
 const ratings = require('../lib/ratings');
@@ -13,6 +15,7 @@ const { routeCommand } = require('../lib/commands');
 
 describe('Group Membership Synchronization', () => {
   const originalFetch = tennisRecord.fetchTennisRecordRating;
+  const originalDeskFetch = tennisDesk.fetchTennisDeskRating;
   const allowedGroupJid = '120363403838804497@g.us';
   const allowedGroupName = 'Bot-testing';
   const secondAllowedGroupJid = '120363111111111111@g.us';
@@ -62,6 +65,14 @@ describe('Group Membership Synchronization', () => {
     ratings.save();
 
     playerActivity.reset();
+    tennisDesk.fetchTennisDeskRating = async (name) => ({
+      success: true,
+      provider: 'thetennisdesk',
+      rating: 3.5,
+      profileUrl: `https://thetennisdesk.com/p/${encodeURIComponent(name)}`,
+      location: 'San Jose (South Bay)',
+      tennisRecord: true
+    });
     tennisRecord.fetchTennisRecordRating = async (name) => ({
       rating: 3.5,
       profileUrl: `https://www.tennisrecord.com/adult/profile.aspx?playername=${encodeURIComponent(name)}`,
@@ -80,6 +91,8 @@ describe('Group Membership Synchronization', () => {
 
   after(() => {
     tennisRecord.fetchTennisRecordRating = originalFetch;
+    tennisDesk.fetchTennisDeskRating = originalDeskFetch;
+    ratingPacer.resetState();
     tennisRecord.config.updateConfig({ enabled: true });
 
     // Restore persistent data stores to pre-test state

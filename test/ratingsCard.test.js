@@ -427,4 +427,73 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.ok(scoutOutsider.error);
     assert.equal(scoutOutsider.image, undefined);
   });
+
+  it('labels The Tennis Desk (TTD), TennisRecord (TR), and LOCAL rating sources accurately', () => {
+    const pTtdLid = '910000001@lid';
+    const pTrLid = '910000002@lid';
+    const pTtdEloLid = '910000003@lid';
+    const pLocalLid = '910000004@lid';
+
+    namesStore.setName(pTtdLid, 'Desk Verified', [], '14085551001@s.whatsapp.net', 'Desk Verified');
+    namesStore.setName(pTrLid, 'Record Verified', [], '14085551002@s.whatsapp.net', 'Record Verified');
+    namesStore.setName(pTtdEloLid, 'Desk Elo', [], '14085551003@s.whatsapp.net', 'Desk Elo');
+    namesStore.setName(pLocalLid, 'Local Only', [], '14085551004@s.whatsapp.net', 'Local Only');
+    namesStore.setGroupMembers(GROUP_A, [
+      { id: '14085551001@s.whatsapp.net', lid: pTtdLid, name: 'Desk Verified' },
+      { id: '14085551002@s.whatsapp.net', lid: pTrLid, name: 'Record Verified' },
+      { id: '14085551003@s.whatsapp.net', lid: pTtdEloLid, name: 'Desk Elo' },
+      { id: '14085551004@s.whatsapp.net', lid: pLocalLid, name: 'Local Only' }
+    ]);
+
+    ratings.save({
+      players: {
+        [pTtdLid]: {
+          rating: 4.1,
+          tennisRecord: true,
+          tennisRecordUrl: 'https://thetennisdesk.com/p/101',
+          ratingProvider: 'thetennisdesk'
+        },
+        [pTrLid]: {
+          rating: 3.9,
+          tennisRecord: true,
+          tennisRecordUrl: 'https://www.tennisrecord.com/adult/profile.aspx?playername=Record%20Verified',
+          ratingProvider: 'tennisrecord'
+        },
+        [pTtdEloLid]: {
+          rating: 3.7,
+          locallyModified: true,
+          tennisRecord: true,
+          tennisRecordUrl: 'https://thetennisdesk.com/p/103'
+        },
+        [pLocalLid]: {
+          rating: 3.3,
+          locallyModified: true,
+          tennisRecord: false,
+          tennisRecordUrl: null
+        }
+      }
+    });
+
+    const groupData = ratingsCard.buildGroupRatingsCardData(GROUP_A);
+    const byId = new Map(groupData.rows.map((r) => [r.id, r]));
+    assert.equal(byId.get(pTtdLid).source, 'TTD');
+    assert.equal(byId.get(pTtdLid).providerId, 'thetennisdesk');
+    assert.equal(byId.get(pTrLid).source, 'TR');
+    assert.equal(byId.get(pTrLid).providerId, 'tennisrecord');
+    assert.equal(byId.get(pTtdEloLid).source, 'TTD');
+    assert.equal(byId.get(pTtdEloLid).providerId, 'thetennisdesk');
+    assert.equal(byId.get(pLocalLid).source, 'LOCAL');
+    assert.equal(groupData.trCount, 3);
+    assert.equal(groupData.localCount, 1);
+    assert.equal(groupData.trPct, 75);
+
+    const ttdScout = ratingsCard.buildPlayerRatingsCardData('Desk Verified', { chatId: GROUP_A });
+    assert.equal(ttdScout.sourceLabel, 'The Tennis Desk Verified');
+    const ttdEloScout = ratingsCard.buildPlayerRatingsCardData('Desk Elo', { chatId: GROUP_A });
+    assert.equal(ttdEloScout.sourceLabel, 'The Tennis Desk + Elo');
+    const trScout = ratingsCard.buildPlayerRatingsCardData('Record Verified', { chatId: GROUP_A });
+    assert.equal(trScout.sourceLabel, 'TennisRecord Verified');
+    const localScout = ratingsCard.buildPlayerRatingsCardData('Local Only', { chatId: GROUP_A });
+    assert.equal(localScout.sourceLabel, 'Local Rating + Elo');
+  });
 });

@@ -6,7 +6,9 @@ const { GROUPS_FILE } = require('../lib/paths');
 const groupsConfig = require('../lib/groupsConfig');
 const namesStore = require('../lib/names');
 const ratings = require('../lib/ratings');
-const tennisRecord = require('../lib/tennisRecord');
+const tennisRecord = require('../lib/ratingProviders/tennisRecord');
+const tennisDesk = require('../lib/ratingProviders/tennisDesk');
+const ratingPacer = require('../lib/ratingProviders/ratingPacer');
 const { handlePlayerCommand, executePlayerTool } = require('../lib/commands/player');
 const { getGroupMetadataCache } = require('../lib/commands/groupCommands');
 
@@ -19,6 +21,7 @@ describe('Associating named rating entries when full name or alias is set', () =
     const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
     const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, 'utf-8') : null;
     const origFetch = tennisRecord.fetchTennisRecordRating;
+    const origDeskFetch = tennisDesk.fetchTennisDeskRating;
     const origTrEnabled = tennisRecord.config.isEnabled;
     const origIsSuperAdmin = groupsConfig.isSuperAdmin;
     const origEnvSuperadmin = process.env.SUPERADMIN_ACCOUNT;
@@ -50,8 +53,8 @@ describe('Associating named rating entries when full name or alias is set', () =
       groupsConfig.saveRawConfig({
         defaults: { sport: 'tennis', courtBookingEnabled: true, tennisRecordEnabled: true },
         groups: {
-          [groupA]: { name: 'Group A', tennisRecordEnabled: true },
-          [groupB]: { name: 'Group B', tennisRecordEnabled: true },
+          [groupA]: { name: 'Group A', tennisRecordEnabled: true, ratingProvider: 'tennisrecord' },
+          [groupB]: { name: 'Group B', tennisRecordEnabled: true, ratingProvider: 'tennisrecord' },
           [groupDisabled]: { name: 'Group Disabled', tennisRecordEnabled: false }
         }
       });
@@ -112,6 +115,15 @@ describe('Associating named rating entries when full name or alias is set', () =
       };
       ratings.save();
 
+      tennisDesk.fetchTennisDeskRating = async (name) => {
+        fetchedNames.push(name);
+        return {
+          success: false,
+          tennisRecord: false,
+          provider: 'thetennisdesk',
+          reason: 'not_found'
+        };
+      };
       tennisRecord.fetchTennisRecordRating = async (name) => {
         fetchedNames.push(name);
         if (/johnathan doe/i.test(name)) {
@@ -211,7 +223,9 @@ describe('Associating named rating entries when full name or alias is set', () =
       ratings.clearAlertsCache();
       ratings.setBotSocket(null);
       tennisRecord.fetchTennisRecordRating = origFetch;
+      tennisDesk.fetchTennisDeskRating = origDeskFetch;
       tennisRecord.config.isEnabled = origTrEnabled;
+      ratingPacer.resetState();
       groupsConfig.isSuperAdmin = origIsSuperAdmin;
       if (origMetaA) metaCache.set(groupA, origMetaA); else metaCache.delete(groupA);
       if (origMetaB) metaCache.set(groupB, origMetaB); else metaCache.delete(groupB);

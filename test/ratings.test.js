@@ -95,7 +95,7 @@ describe('ratings', () => {
       isSanJoseLocation,
       isSanJoseOrNearbyLocation,
       rankLocation
-    } = require("../lib/tennisRecord");
+    } = require("../lib/ratingProviders/tennisRecord");
 
     it("should correctly identify San Jose locations", () => {
       assert.equal(isSanJoseLocation("San Jose, CA"), true);
@@ -118,17 +118,31 @@ describe('ratings', () => {
   });
 
   describe("tennisRecord: false handling and superadmin alerts", () => {
-    const tennisRecord = require("../lib/tennisRecord");
+    const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+    const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+    const ratingPacer = require("../lib/ratingProviders/ratingPacer");
     const ratings = require("../lib/ratings");
     const origFetch = tennisRecord.fetchTennisRecordRating;
+    const origDeskFetch = tennisDesk.fetchTennisDeskRating;
 
     function restore() {
       tennisRecord.fetchTennisRecordRating = origFetch;
+      tennisDesk.fetchTennisDeskRating = origDeskFetch;
+      ratingPacer.resetState();
       ratings.clearAlertsCache();
       ratings.setBotSocket(null);
     }
 
     it("should set tennisRecord: false and rating to 3.0 and alert superadmin when profile not found", async () => {
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "not_found"
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -154,7 +168,7 @@ describe('ratings', () => {
         assert.equal(res.failureReason, "not_found");
 
         assert.equal(sentAlerts.length >= 1, true, "Superadmin should have received an alert message");
-        assert.match(sentAlerts[0].content.text, /Profile not found on TennisRecord.com/);
+        assert.match(sentAlerts[0].content.text, /Profile not found on (?:TennisRecord\.com|The Tennis Desk \/ TennisRecord)/);
         assert.match(sentAlerts[0].content.text, /Unknown Person/);
         assert.match(sentAlerts[0].content.text, /tennisRecord: false/);
       } finally {
@@ -163,6 +177,16 @@ describe('ratings', () => {
     });
 
     it("should set tennisRecord: false, rating to 3.0 and alert superadmin when not in San Jose or nearby areas", async () => {
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "not_in_area",
+        details: { locations: ["Dallas, TX", "Austin, TX"] }
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -197,6 +221,22 @@ describe('ratings', () => {
     });
 
     it("should set tennisRecord: false, rating to 3.0 and alert superadmin when multiple players found in San Jose", async () => {
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        rating: null,
+        profileUrl: null,
+        location: "San Jose, CA",
+        reason: "multiple_in_san_jose",
+        details: {
+          sanJoseCount: 2,
+          candidates: [
+            { pName: "David Lee", location: "San Jose, CA" },
+            { pName: "David Lee", location: "San Jose, CA" }
+          ]
+        }
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -240,6 +280,15 @@ describe('ratings', () => {
       process.env.SUPERADMIN_ACCOUNT = "1234567890@lid";
       ratings.clearAlertsCache();
 
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "not_found"
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -261,7 +310,7 @@ describe('ratings', () => {
         await ratings.updateRatingFromFullName("test_player_env", "Unknown Player", { sock: mockSock });
         assert.equal(sentAlerts.length, 1);
         assert.equal(sentAlerts[0].jid, "1234567890@lid");
-        assert.match(sentAlerts[0].content.text, /Profile not found on TennisRecord\.com/);
+        assert.match(sentAlerts[0].content.text, /Profile not found on (?:TennisRecord\.com|The Tennis Desk \/ TennisRecord)/);
       } finally {
         process.env.SUPERADMIN_ACCOUNT = origEnvSuperadmin;
         restore();
@@ -270,6 +319,10 @@ describe('ratings', () => {
 
     it("should not try to update rating from tennisrecord.com when tennisRecord is false in refreshPeriodicRatings", async () => {
       const fetchedNames = [];
+      tennisDesk.fetchTennisDeskRating = async (name) => {
+        fetchedNames.push(name);
+        return { success: true, tennisRecord: true, provider: "thetennisdesk", rating: 3.5, profileUrl: "https://thetennisdesk.com/p/1" };
+      };
       tennisRecord.fetchTennisRecordRating = async (name) => {
         fetchedNames.push(name);
         return { success: true, tennisRecord: true, rating: 3.5, profileUrl: "https://example.com" };
@@ -299,6 +352,9 @@ describe('ratings', () => {
       namesStore.setName("mock_paused_tr@lid", "Paused Player");
 
       const fetchedNames = [];
+      tennisDesk.fetchTennisDeskRating = async () => (
+        { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" }
+      );
       tennisRecord.fetchTennisRecordRating = async (name) => {
         fetchedNames.push(name);
         return { success: true, tennisRecord: true, rating: 4.0, profileUrl: "https://example.com/paused" };
@@ -329,6 +385,9 @@ describe('ratings', () => {
       const namesStore = require("../lib/names");
       namesStore.setName("mock_refresh_fetch_fail@lid", "Fetch Fail Player");
 
+      tennisDesk.fetchTennisDeskRating = async () => (
+        { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" }
+      );
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -363,6 +422,9 @@ describe('ratings', () => {
       const namesStore = require("../lib/names");
       namesStore.setName("mock_refresh_decode_fail@lid", "Decode Fail Player");
 
+      tennisDesk.fetchTennisDeskRating = async () => (
+        { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" }
+      );
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: true,
         tennisRecord: true,
@@ -394,6 +456,10 @@ describe('ratings', () => {
 
     it("should not try to query tennisrecord.com on resetRating when tennisRecord is false", async () => {
       let fetchCalled = false;
+      tennisDesk.fetchTennisDeskRating = async () => {
+        fetchCalled = true;
+        return { success: true, tennisRecord: true, provider: "thetennisdesk", rating: 4.0, profileUrl: "https://thetennisdesk.com/p/1" };
+      };
       tennisRecord.fetchTennisRecordRating = async () => {
         fetchCalled = true;
         return { success: true, tennisRecord: true, rating: 4.0, profileUrl: "https://example.com" };
@@ -462,7 +528,8 @@ describe('ratings', () => {
     const fs = require("fs");
     const ratings = require("../lib/ratings");
     const namesStore = require("../lib/names");
-    const tennisRecord = require("../lib/tennisRecord");
+    const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+    const tennisDesk = require("../lib/ratingProviders/tennisDesk");
 
     it("should preserve player entries whose name field is undefined (standard ratings.json schema)", () => {
       const origFile = fs.readFileSync(ratings.RATINGS_FILE, "utf8");
@@ -509,6 +576,11 @@ describe('ratings', () => {
 
       const calledPlayers = [];
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
+      tennisDesk.fetchTennisDeskRating = async (name) => {
+        calledPlayers.push(name);
+        return { success: false, tennisRecord: false, provider: "thetennisdesk", rating: null, reason: "not_found" };
+      };
       tennisRecord.fetchTennisRecordRating = async (name) => {
         calledPlayers.push(name);
         return { success: false, tennisRecord: false, rating: null, reason: "not_found" };
@@ -529,6 +601,7 @@ describe('ratings', () => {
         assert.equal(alerts.some((a) => a.content?.text?.includes("Existing Player")), false, "No superadmin alert should be sent for existing player");
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         delete data.players[existingLid];
         ratings.setBotSocket(null);
       }
@@ -580,6 +653,7 @@ describe('ratings', () => {
       const namesStore = require("../lib/names");
       const data = ratings.load();
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origFile = fs.readFileSync(ratings.RATINGS_FILE, "utf8");
 
       const pHigherNewer = "mock_tr_higher_newer@lid";
@@ -602,6 +676,9 @@ describe('ratings', () => {
         "NTRP Only": { rating: 4.00, dynamicRating: null, dynamicRatingDate: null, isDynamicRating: false }
       };
 
+      tennisDesk.fetchTennisDeskRating = async () => (
+        { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" }
+      );
       tennisRecord.fetchTennisRecordRating = async (name) => ({
         success: true,
         tennisRecord: true,
@@ -657,6 +734,7 @@ describe('ratings', () => {
           delete data.players[lid];
         }
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         fs.writeFileSync(ratings.RATINGS_FILE, origFile, "utf8");
       }
     });
@@ -667,7 +745,9 @@ describe('ratings', () => {
       const groupsConfig = require("../lib/groupsConfig");
       const namesStore = require("../lib/names");
       const ratings = require("../lib/ratings");
-      const tennisRecord = require("../lib/tennisRecord");
+      const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+      const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+      const ratingPacer = require("../lib/ratingProviders/ratingPacer");
       const { handlePlayerCommand } = require("../lib/commands/player");
 
       const origGroupsExists = fs.existsSync(GROUPS_FILE);
@@ -677,6 +757,7 @@ describe('ratings', () => {
       const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
       const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origTrEnabled = tennisRecord.config.isEnabled;
 
       const disabledGroupJid = "120363000000091111@g.us";
@@ -687,6 +768,17 @@ describe('ratings', () => {
 
       const fetchedNames = [];
       tennisRecord.config.isEnabled = () => true;
+      tennisDesk.fetchTennisDeskRating = async (name) => {
+        fetchedNames.push(name);
+        return {
+          success: true,
+          tennisRecord: true,
+          provider: "thetennisdesk",
+          rating: 4.0,
+          profileUrl: `https://thetennisdesk.com/p/${encodeURIComponent(name)}`,
+          location: "San Jose, CA"
+        };
+      };
       tennisRecord.fetchTennisRecordRating = async (name) => {
         fetchedNames.push(name);
         return {
@@ -808,7 +900,9 @@ describe('ratings', () => {
         assert.equal(fetchedNames.length, 0);
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
 
         for (const cg of [disabledGroupJid, enabledGroupJid]) {
           const fp = namesStore.getGroupFilePath(cg);
@@ -836,7 +930,9 @@ describe('ratings', () => {
       const namesStore = require("../lib/names");
       const ratings = require("../lib/ratings");
       const matchups = require("../lib/matchups");
-      const tennisRecord = require("../lib/tennisRecord");
+      const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+      const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+      const ratingPacer = require("../lib/ratingProviders/ratingPacer");
       const { handlePlayerCommand } = require("../lib/commands/player");
 
       const origGroupsExists = fs.existsSync(GROUPS_FILE);
@@ -846,6 +942,7 @@ describe('ratings', () => {
       const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
       const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origTrEnabled = tennisRecord.config.isEnabled;
 
       const group350Jid = "120363000000093501@g.us";
@@ -859,6 +956,15 @@ describe('ratings', () => {
       const playerTrFail = "94001000000005@lid";
 
       tennisRecord.config.isEnabled = () => true;
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "not_found"
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -976,7 +1082,9 @@ describe('ratings', () => {
         assert.match(resetCmdOut, /3\.50/);
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
 
         for (const cg of [group350Jid, group400Jid, groupTrFallbackJid]) {
           const fp = namesStore.getGroupFilePath(cg);
@@ -1002,7 +1110,9 @@ describe('ratings', () => {
     const http = require("node:http");
     const crypto = require("node:crypto");
     const fs = require("node:fs");
-    const tennisRecord = require("../lib/tennisRecord");
+    const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+    const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+    const ratingPacer = require("../lib/ratingProviders/ratingPacer");
     const ratings = require("../lib/ratings");
     const namesStore = require("../lib/names");
     const { TENNIS_RECORD_FILE } = require("../lib/paths");
@@ -1122,6 +1232,7 @@ describe('ratings', () => {
         assert.equal(verifyRequests, 1);
       } finally {
         tennisRecord.clearBrowserCookies();
+        ratingPacer.resetState();
         await new Promise((resolve) => server.close(resolve));
         if (origConfigExists) fs.writeFileSync(TENNIS_RECORD_FILE, origConfigContent, "utf8");
         else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
@@ -1164,6 +1275,7 @@ describe('ratings', () => {
         assert.equal(res.reason, "fetch_error");
       } finally {
         tennisRecord.clearBrowserCookies();
+        ratingPacer.resetState();
         await new Promise((resolve) => server.close(resolve));
         if (origConfigExists) fs.writeFileSync(TENNIS_RECORD_FILE, origConfigContent, "utf8");
         else if (fs.existsSync(TENNIS_RECORD_FILE)) fs.unlinkSync(TENNIS_RECORD_FILE);
@@ -1173,6 +1285,7 @@ describe('ratings', () => {
 
     it("does NOT set tennisRecord: false, reset rating to default, or send false alerts on transient lookup errors", async () => {
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
       const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf8") : null;
       const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
@@ -1188,6 +1301,16 @@ describe('ratings', () => {
         }
       };
 
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        transient: true,
+        rating: null,
+        profileUrl: null,
+        location: null,
+        reason: "rate_limited"
+      });
       tennisRecord.fetchTennisRecordRating = async () => ({
         success: false,
         tennisRecord: false,
@@ -1244,6 +1367,8 @@ describe('ratings', () => {
         assert.equal(sentAlerts.length, 0, "Should NOT send false 'Profile not found' superadmin alerts on transient error");
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
+        ratingPacer.resetState();
         ratings.clearAlertsCache();
         ratings.setBotSocket(null);
         if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf8");
@@ -1263,7 +1388,9 @@ describe('ratings', () => {
     const groupsConfig = require("../lib/groupsConfig");
     const namesStore = require("../lib/names");
     const ratings = require("../lib/ratings");
-    const tennisRecord = require("../lib/tennisRecord");
+    const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+    const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+    const ratingPacer = require("../lib/ratingProviders/ratingPacer");
     const { handlePlayerCommand } = require("../lib/commands/player");
     const { getGroupMetadataCache } = require("../lib/commands/groupCommands");
 
@@ -1275,6 +1402,7 @@ describe('ratings', () => {
       const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
       const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origTrEnabled = tennisRecord.config.isEnabled;
       const origIsSuperAdmin = groupsConfig.isSuperAdmin;
 
@@ -1294,6 +1422,12 @@ describe('ratings', () => {
 
       const fetched = [];
       tennisRecord.config.isEnabled = () => true;
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        reason: "not_found"
+      });
       tennisRecord.fetchTennisRecordRating = async (name) => {
         fetched.push(name);
         return {
@@ -1342,8 +1476,8 @@ describe('ratings', () => {
         groupsConfig.saveRawConfig({
           defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true },
           groups: {
-            [groupA]: { name: "Morning Group A", tennisRecordEnabled: true },
-            [groupB]: { name: "Evening Group B", tennisRecordEnabled: true },
+            [groupA]: { name: "Morning Group A", tennisRecordEnabled: true, ratingProvider: "tennisrecord" },
+            [groupB]: { name: "Evening Group B", tennisRecordEnabled: true, ratingProvider: "tennisrecord" },
             [disabledGroup]: { name: "Casual Disabled Group", tennisRecordEnabled: false }
           }
         });
@@ -1436,7 +1570,9 @@ describe('ratings', () => {
         assert.match(pausedOnlyRes, /!refreshratings --all --group="Evening Group B"/);
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
         groupsConfig.isSuperAdmin = origIsSuperAdmin;
         if (origMetaA) metaCache.set(groupA, origMetaA); else metaCache.delete(groupA);
         if (origMetaB) metaCache.set(groupB, origMetaB); else metaCache.delete(groupB);
@@ -1471,8 +1607,16 @@ describe('ratings', () => {
       const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
       const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
       const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
-      const origFetch = require("../lib/tennisRecord").fetchTennisRecordRating;
-      require("../lib/tennisRecord").fetchTennisRecordRating = async () => ({
+      const origFetch = require("../lib/ratingProviders/tennisRecord").fetchTennisRecordRating;
+      const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
+      tennisDesk.fetchTennisDeskRating = async () => ({
+        success: false,
+        tennisRecord: false,
+        provider: "thetennisdesk",
+        reason: "not_found"
+      });
+      require("../lib/ratingProviders/tennisRecord").fetchTennisRecordRating = async () => ({
         success: true,
         tennisRecord: true,
         rating: 3.5,
@@ -1502,7 +1646,8 @@ describe('ratings', () => {
         await ratings.syncRatingsWithNames();
         assert.equal(ratings.load().players["14085557777@s.whatsapp.net"]?.rating, 3.88);
       } finally {
-        require("../lib/tennisRecord").fetchTennisRecordRating = origFetch;
+        require("../lib/ratingProviders/tennisRecord").fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
         else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
         namesStore.reload();
@@ -1706,7 +1851,9 @@ describe('ratings', () => {
       const namesStore = require("../lib/names");
       const ratings = require("../lib/ratings");
       const stats = require("../lib/stats");
-      const tennisRecord = require("../lib/tennisRecord");
+      const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+      const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+      const ratingPacer = require("../lib/ratingProviders/ratingPacer");
       const { handlePlayerCommand } = require("../lib/commands/player");
       const { getGroupMetadataCache } = require("../lib/commands/groupCommands");
 
@@ -1717,6 +1864,7 @@ describe('ratings', () => {
       const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
       const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
       const origFetch = tennisRecord.fetchTennisRecordRating;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
       const origTrEnabled = tennisRecord.config.isEnabled;
       const origIsSuperAdmin = groupsConfig.isSuperAdmin;
       const metaCache = getGroupMetadataCache();
@@ -1741,8 +1889,8 @@ describe('ratings', () => {
         groupsConfig.saveRawConfig({
           defaults: { sport: "tennis", courtBookingEnabled: true, tennisRecordEnabled: true },
           groups: {
-            [groupA]: { name: "Group A", tennisRecordEnabled: true },
-            [groupB]: { name: "Group B", tennisRecordEnabled: true }
+            [groupA]: { name: "Group A", tennisRecordEnabled: true, ratingProvider: "tennisrecord" },
+            [groupB]: { name: "Group B", tennisRecordEnabled: true, ratingProvider: "tennisrecord" }
           }
         });
 
@@ -1779,6 +1927,12 @@ describe('ratings', () => {
         stats.recordMatch(["Alex"], ["Opp A"], "6-3", { sets: [[6, 3]], chatId: groupA });
         stats.recordMatch(["Alex", "Sam"], ["Opp B1", "Opp B2"], "6-4", { sets: [[6, 4]], chatId: groupB });
 
+        tennisDesk.fetchTennisDeskRating = async () => ({
+          success: false,
+          tennisRecord: false,
+          provider: "thetennisdesk",
+          reason: "not_found"
+        });
         tennisRecord.fetchTennisRecordRating = async (name) => {
           if (/alex/i.test(name)) {
             return {
@@ -1861,7 +2015,9 @@ describe('ratings', () => {
         assert.deepEqual(diskScoresA[0].winners, ["Alex"]);
       } finally {
         tennisRecord.fetchTennisRecordRating = origFetch;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
         tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
         groupsConfig.isSuperAdmin = origIsSuperAdmin;
         if (origMetaA) metaCache.set(groupA, origMetaA); else metaCache.delete(groupA);
         if (origMetaB) metaCache.set(groupB, origMetaB); else metaCache.delete(groupB);
@@ -1874,6 +2030,252 @@ describe('ratings', () => {
           const fp = namesStore.getGroupFilePath(cg);
           if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
         }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+  });
+
+  describe("Multi-provider fallback, cooldown deferrals, and paced refresh batching", () => {
+    const fs = require("node:fs");
+    const { GROUPS_FILE } = require("../lib/paths");
+    const groupsConfig = require("../lib/groupsConfig");
+    const namesStore = require("../lib/names");
+    const ratings = require("../lib/ratings");
+    const tennisRecord = require("../lib/ratingProviders/tennisRecord");
+    const tennisDesk = require("../lib/ratingProviders/tennisDesk");
+    const ratingPacer = require("../lib/ratingProviders/ratingPacer");
+
+    it("uses The Tennis Desk by default and falls back to TennisRecord on not_found / not_in_area / ambiguous / rate_limited", async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origTrFetch = tennisRecord.fetchTennisRecordRating;
+      const origTdFetch = tennisDesk.fetchTennisDeskRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+
+      const groupTd = "120363000000068111@g.us";
+      const groupTr = "120363000000068222@g.us";
+      const lid1 = "68111000000001@lid";
+      const lid2 = "68111000000002@lid";
+      const lid3 = "68222000000003@lid";
+      const calls = [];
+
+      try {
+        tennisRecord.config.isEnabled = () => true;
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, ratingProvider: "thetennisdesk" },
+          groups: {
+            [groupTd]: { name: "Desk Primary Group" },
+            [groupTr]: { name: "TR Primary Group", ratingProvider: "tennisrecord" }
+          }
+        });
+
+        namesStore.save({
+          [lid1]: { name: "Desk Hit", fullName: "Desk Hit", groups: { [groupTd]: {} } },
+          [lid2]: { name: "Fallback Hit", fullName: "Fallback Hit", groups: { [groupTd]: {} } },
+          [lid3]: { name: "Reverse Hit", fullName: "Reverse Hit", groups: { [groupTr]: {} } }
+        });
+        ratings.load().players = {};
+
+        tennisDesk.fetchTennisDeskRating = async (name) => {
+          calls.push(`td:${name}`);
+          if (name === "Desk Hit") {
+            return {
+              success: true,
+              tennisRecord: true,
+              provider: "thetennisdesk",
+              rating: 3.77,
+              dynamicRating: 3.77,
+              dynamicRatingDate: "2026-10-05",
+              isDynamicRating: true,
+              profileUrl: "https://thetennisdesk.com/p/101",
+              location: "Silver Creek Valley Country Club (Lower Peninsula)"
+            };
+          }
+          if (name === "Fallback Hit") {
+            return { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_in_area" };
+          }
+          if (name === "Reverse Hit") {
+            return {
+              success: true,
+              tennisRecord: true,
+              provider: "thetennisdesk",
+              rating: 4.12,
+              profileUrl: "https://thetennisdesk.com/p/303",
+              location: "San Jose (South Bay)"
+            };
+          }
+          return { success: false, tennisRecord: false, provider: "thetennisdesk", reason: "not_found" };
+        };
+
+        tennisRecord.fetchTennisRecordRating = async (name) => {
+          calls.push(`tr:${name}`);
+          if (name === "Fallback Hit") {
+            return {
+              success: true,
+              tennisRecord: true,
+              provider: "tennisrecord",
+              rating: 3.64,
+              profileUrl: "https://www.tennisrecord.com/adult/profile.aspx?playername=Fallback%20Hit",
+              location: "San Jose, CA"
+            };
+          }
+          if (name === "Reverse Hit") {
+            return { success: false, tennisRecord: false, provider: "tennisrecord", transient: true, reason: "browser_verification" };
+          }
+          return { success: false, tennisRecord: false, provider: "tennisrecord", reason: "not_found" };
+        };
+
+        // 1. TTD hit avoids TR completely
+        await ratings.ensureRated([{ name: "Desk Hit", lid: lid1 }], { chatId: groupTd });
+        assert.deepEqual(calls, ["td:Desk Hit"]);
+        assert.equal(ratings.load().players[lid1].rating, 3.77);
+        assert.equal(ratings.load().players[lid1].ratingProvider, "thetennisdesk");
+
+        // 2. TTD not_in_area falls back to TR cleanly
+        calls.length = 0;
+        await ratings.ensureRated([{ name: "Fallback Hit", lid: lid2 }], { chatId: groupTd });
+        assert.deepEqual(calls, ["td:Fallback Hit", "tr:Fallback Hit"]);
+        assert.equal(ratings.load().players[lid2].rating, 3.64);
+        assert.equal(ratings.load().players[lid2].ratingProvider, "tennisrecord");
+
+        // 3. TR primary failing with browser_verification falls back to TTD cleanly
+        calls.length = 0;
+        await ratings.ensureRated([{ name: "Reverse Hit", lid: lid3 }], { chatId: groupTr });
+        assert.deepEqual(calls, ["tr:Reverse Hit", "td:Reverse Hit"]);
+        assert.equal(ratings.load().players[lid3].rating, 4.12);
+        assert.equal(ratings.load().players[lid3].ratingProvider, "thetennisdesk");
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origTrFetch;
+        tennisDesk.fetchTennisDeskRating = origTdFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
+        for (const cg of [groupTd, groupTr]) {
+          const fp = namesStore.getGroupFilePath(cg);
+          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+        }
+        if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
+        else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsExists) fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, "utf-8");
+        else if (fs.existsSync(ratings.RATINGS_FILE)) fs.unlinkSync(ratings.RATINGS_FILE);
+        ratings.load().players = ratings.loadFromDisk().players;
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, "utf-8");
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+      }
+    });
+
+    it("stops periodic sweep on active cooldown and batches non-forced refreshes oldest-first (cap 8)", async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, "utf-8") : null;
+      const origNamesExists = fs.existsSync(namesStore.NAMES_FILE);
+      const origNamesContent = origNamesExists ? fs.readFileSync(namesStore.NAMES_FILE, "utf-8") : null;
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, "utf-8") : null;
+      const origTrFetch = tennisRecord.fetchTennisRecordRating;
+      const origTdFetch = tennisDesk.fetchTennisDeskRating;
+      const origTrEnabled = tennisRecord.config.isEnabled;
+
+      const groupId = "120363000000068333@g.us";
+      const fetched = [];
+
+      try {
+        tennisRecord.config.isEnabled = () => true;
+        groupsConfig.saveRawConfig({
+          defaults: { sport: "tennis", courtBookingEnabled: true, ratingProvider: "thetennisdesk" },
+          groups: {
+            [groupId]: { name: "Batch Refresh Group" }
+          }
+        });
+
+        const namesPayload = {};
+        const playersPayload = {};
+        for (let i = 1; i <= 10; i++) {
+          const lid = `683330000000${String(i).padStart(2, "0")}@lid`;
+          const label = `Batch Player ${String(i).padStart(2, "0")}`;
+          namesPayload[lid] = { name: label, fullName: label, groups: { [groupId]: {} } };
+          // Player 1 has never refreshed (null); Players 2..10 ordered oldest -> newest in 2020-01
+          playersPayload[lid] = {
+            rating: 3.5,
+            locallyModified: false,
+            ratingProvider: "thetennisdesk",
+            tennisRecord: true,
+            tennisRecordUrl: `https://thetennisdesk.com/p/${1000 + i}`,
+            lastRefreshedAt: i === 1 ? null : `2020-01-${String(i).padStart(2, "0")}T00:00:00.000Z`
+          };
+        }
+        namesStore.save(namesPayload);
+        ratings.load().players = playersPayload;
+        ratings.save();
+
+        tennisDesk.fetchTennisDeskRating = async (name) => {
+          fetched.push(name);
+          return {
+            success: true,
+            tennisRecord: true,
+            provider: "thetennisdesk",
+            rating: 3.8,
+            profileUrl: `https://thetennisdesk.com/p/${encodeURIComponent(name)}`,
+            location: "San Jose (South Bay)"
+          };
+        };
+        tennisRecord.fetchTennisRecordRating = async () => ({
+          success: false,
+          tennisRecord: false,
+          provider: "tennisrecord",
+          reason: "not_found"
+        });
+
+        // 1. Non-forced sweep defaults to cap of 8, picking null + oldest first (Players 1..8)
+        const batchRes = await ratings.refreshPeriodicRatings({ force: false, delayMs: 0, chatId: groupId });
+        assert.equal(batchRes.checkedCount, ratings.DEFAULT_PERIODIC_REFRESH_BATCH_SIZE);
+        assert.equal(batchRes.updatedCount, 8);
+        assert.equal(batchRes.deferredCount, 2);
+        assert.deepEqual(fetched, [
+          "Batch Player 01",
+          "Batch Player 02",
+          "Batch Player 03",
+          "Batch Player 04",
+          "Batch Player 05",
+          "Batch Player 06",
+          "Batch Player 07",
+          "Batch Player 08"
+        ]);
+
+        // 2. When all active providers are in cooldown, remaining players defer with 0 outbound calls
+        fetched.length = 0;
+        ratingPacer.recordFailure("thetennisdesk", "rate_limited", 429, 120_000);
+        ratingPacer.recordFailure("tennisrecord", "rate_limited", 429, 120_000);
+
+        const cooldownRes = await ratings.refreshPeriodicRatings({ force: false, delayMs: 0, chatId: groupId });
+        assert.equal(cooldownRes.checkedCount, 0);
+        assert.equal(fetched.length, 0);
+
+        // Also check ensureRated queues null-refreshed default without hitting external network when in cooldown
+        const unratedLid = "68333000000099@lid";
+        await ratings.ensureRated([{ name: "Deferred New", lid: unratedLid }], { chatId: groupId });
+        assert.equal(fetched.length, 0);
+        assert.equal(ratings.load().players[unratedLid].lastRefreshedAt, null);
+        assert.equal(ratings.load().players[unratedLid].tennisRecord, true);
+      } finally {
+        tennisRecord.fetchTennisRecordRating = origTrFetch;
+        tennisDesk.fetchTennisDeskRating = origTdFetch;
+        tennisRecord.config.isEnabled = origTrEnabled;
+        ratingPacer.resetState();
+        const fp = namesStore.getGroupFilePath(groupId);
+        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
         if (origNamesExists) fs.writeFileSync(namesStore.NAMES_FILE, origNamesContent, "utf-8");
         else if (fs.existsSync(namesStore.NAMES_FILE)) fs.unlinkSync(namesStore.NAMES_FILE);
         namesStore.reload();

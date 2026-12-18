@@ -8,7 +8,9 @@ const ratings = require('../lib/ratings');
 const playerActivity = require('../lib/playerActivity');
 const groupsConfig = require('../lib/groupsConfig');
 const groupSync = require('../lib/groupSync');
-const tennisRecord = require('../lib/tennisRecord');
+const tennisRecord = require('../lib/ratingProviders/tennisRecord');
+const tennisDesk = require('../lib/ratingProviders/tennisDesk');
+const ratingPacer = require('../lib/ratingProviders/ratingPacer');
 const stats = require('../lib/stats');
 const { getGroupMetadataCache } = require('../lib/commands/groupCommands');
 const {
@@ -24,6 +26,7 @@ const { isSamePlayerName } = require('../lib/commands/lineupCommands');
 
 describe('Multi-group names isolation and persisted group metadata', () => {
   const originalFetch = tennisRecord.fetchTennisRecordRating;
+  const originalDeskFetch = tennisDesk.fetchTennisDeskRating;
   const group1Jid = '120363111111111111@g.us';
   const group1Name = 'Tennis Group One';
   const group2Jid = '120363222222222222@g.us';
@@ -80,6 +83,14 @@ describe('Multi-group names isolation and persisted group metadata', () => {
     playerActivity.reset();
     namesStore.getAllGroupMemberships().clear();
 
+    tennisDesk.fetchTennisDeskRating = async (name) => ({
+      success: true,
+      provider: 'thetennisdesk',
+      rating: 3.5,
+      profileUrl: `https://thetennisdesk.com/p/${encodeURIComponent(name)}`,
+      location: 'San Jose (South Bay)',
+      tennisRecord: true
+    });
     tennisRecord.fetchTennisRecordRating = async (name) => ({
       rating: 3.5,
       profileUrl: `https://www.tennisrecord.com/adult/profile.aspx?playername=${encodeURIComponent(name)}`,
@@ -90,6 +101,8 @@ describe('Multi-group names isolation and persisted group metadata', () => {
 
   after(() => {
     tennisRecord.fetchTennisRecordRating = originalFetch;
+    tennisDesk.fetchTennisDeskRating = originalDeskFetch;
+    ratingPacer.resetState();
 
     if (snapshotNames !== null) {
       try { namesStore.save(JSON.parse(snapshotNames)); } catch (_) { fs.writeFileSync(namesFile, snapshotNames, 'utf8'); }

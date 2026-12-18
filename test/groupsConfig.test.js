@@ -66,6 +66,13 @@ const {
   normalizeMinPlayersToKeepCourt,
   formatMinPlayersToKeepCourtLabel,
   getMinPlayersToKeepCourt,
+  DEFAULT_RATING_PROVIDER,
+  VALID_RATING_PROVIDERS,
+  parseRatingProvider,
+  normalizeRatingProvider,
+  formatRatingProviderLabel,
+  getRatingProvider,
+  isRatingLookupEnabled,
   getSuperAdminLids
 } = require('../lib/groupsConfig');
 const { handleGroupCommand, executeGroupTool } = require('../lib/commands/groupCommands');
@@ -1104,6 +1111,106 @@ describe('groupsConfig', () => {
           const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'MinKeepGroupA', minPlayersToKeepCourt: 'default' }, superJid, 'dm@s.whatsapp.net');
           assert.match(toolRes, /\*Min Players To Keep Court:\* 2 players/);
           assert.equal(loadRawConfig().groups[groupA].minPlayersToKeepCourt, undefined);
+        }
+      } finally {
+        if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        require('../lib/groupsConfig').reloadConfig();
+      }
+    });
+  });
+
+  describe('ratingProvider per-group configuration', () => {
+    it('defaults to thetennisdesk, parses aliases, supports inheritance, reset, tennisRecordEnabled interaction, and formatting', async () => {
+      const origGroupsExists = fs.existsSync(GROUPS_FILE);
+      const origGroupsContent = origGroupsExists ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+
+      try {
+        const groupA = '120363000000066661@g.us';
+        const groupB = '120363000000066662@g.us';
+        saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: true },
+          groups: {}
+        });
+
+        assert.equal(DEFAULT_RATING_PROVIDER, 'thetennisdesk');
+        assert.deepEqual(VALID_RATING_PROVIDERS, ['thetennisdesk', 'tennisrecord', 'none']);
+        assert.equal(getRatingProvider(null), 'thetennisdesk');
+        assert.equal(isRatingLookupEnabled(null), true);
+
+        assert.equal(parseRatingProvider('ttd'), 'thetennisdesk');
+        assert.equal(parseRatingProvider('td'), 'thetennisdesk');
+        assert.equal(parseRatingProvider('tennis-desk'), 'thetennisdesk');
+        assert.equal(parseRatingProvider('tr'), 'tennisrecord');
+        assert.equal(parseRatingProvider('tennisrecord'), 'tennisrecord');
+        assert.equal(parseRatingProvider('off'), 'none');
+        assert.equal(parseRatingProvider(false), 'none');
+        assert.equal(parseRatingProvider('default'), null);
+        assert.equal(parseRatingProvider('invalid-provider'), undefined);
+        assert.equal(normalizeRatingProvider(null, 'tennisrecord'), 'tennisrecord');
+        assert.equal(formatRatingProviderLabel('thetennisdesk'), 'The Tennis Desk');
+        assert.equal(formatRatingProviderLabel('tennisrecord'), 'TennisRecord');
+        assert.equal(formatRatingProviderLabel('none'), 'Disabled (none)');
+
+        const addedA = addGroup(groupA, {
+          name: 'ProviderGroupA',
+          ratingProvider: 'tr'
+        });
+        assert.equal(addedA.ratingProvider, 'tennisrecord');
+        assert.equal(getRatingProvider(groupA), 'tennisrecord');
+        assert.equal(isRatingLookupEnabled(groupA), true);
+        assert.equal(isTennisRecordEnabled(groupA), true);
+
+        const addedB = addGroup(groupB, { name: 'ProviderGroupB' });
+        assert.equal(addedB.ratingProvider, undefined);
+        assert.equal(getRatingProvider(groupB), 'thetennisdesk');
+
+        assert.throws(() => addGroup('120363000000066663@g.us', { name: 'BadProv', ratingProvider: 'utr' }), /Invalid rating provider/);
+        assert.throws(() => updateGroupConfig(groupA, { ratingProvider: 'bad' }), /Invalid rating provider/);
+
+        assert.match(formatGroupConfig(groupA), /\*Rating Provider:\* TennisRecord/);
+        assert.match(formatGroupConfig(groupB), /\*Rating Provider:\* The Tennis Desk/);
+        assert.match(formatAllGroupsConfig(), /• Rating Provider: The Tennis Desk/);
+
+        // Alias normalization & disabling via ratingProvider: 'none'
+        updateGroupConfig(groupA, { rating_provider: 'none' });
+        assert.equal(getRatingProvider(groupA), 'none');
+        assert.equal(isRatingLookupEnabled(groupA), false);
+        assert.equal(isTennisRecordEnabled(groupA), false);
+        assert.equal(loadRawConfig().groups[groupA].rating_provider, undefined);
+        assert.equal(loadRawConfig().groups[groupA].ratingProvider, 'none');
+
+        // Switching back to an active provider restores enabled state even if tennisRecordEnabled was false
+        updateGroupConfig(groupA, { tennisRecordEnabled: false });
+        assert.equal(getRatingProvider(groupA), 'none');
+        updateGroupConfig(groupA, { ratingProvider: 'td' });
+        assert.equal(getRatingProvider(groupA), 'thetennisdesk');
+        assert.equal(isRatingLookupEnabled(groupA), true);
+        assert.equal(isTennisRecordEnabled(groupA), true);
+        assert.equal(loadRawConfig().groups[groupA].tennisRecordEnabled, undefined);
+
+        // Reset to 'default' inherits defaults.ratingProvider
+        updateGroupConfig(groupA, { ratingProvider: 'default' });
+        assert.equal(loadRawConfig().groups[groupA].ratingProvider, undefined);
+
+        const cfg = loadRawConfig();
+        cfg.defaults.ratingProvider = 'tennisrecord';
+        saveRawConfig(cfg);
+        assert.equal(getRatingProvider(null), 'tennisrecord');
+        assert.equal(getRatingProvider(groupA), 'tennisrecord');
+        assert.equal(getRatingProvider(groupB), 'tennisrecord');
+        assert.match(formatAllGroupsConfig(), /• Rating Provider: TennisRecord/);
+
+        const superAdmins = [...getSuperAdminLids()];
+        const superJid = superAdmins[0];
+        if (superJid) {
+          const cmdRes = await handleGroupCommand({}, '!setgroupconfig ProviderGroupA ratingProvider=thetennisdesk', 'dm@s.whatsapp.net', superJid);
+          assert.match(cmdRes, /\*Rating Provider:\* The Tennis Desk/);
+          assert.equal(getRatingProvider(groupA), 'thetennisdesk');
+
+          const toolRes = await executeGroupTool({}, 'update_group_config', { jidOrName: 'ProviderGroupA', ratingProvider: 'default' }, superJid, 'dm@s.whatsapp.net');
+          assert.match(toolRes, /\*Rating Provider:\* TennisRecord/);
+          assert.equal(loadRawConfig().groups[groupA].ratingProvider, undefined);
         }
       } finally {
         if (origGroupsExists) fs.writeFileSync(GROUPS_FILE, origGroupsContent, 'utf-8');

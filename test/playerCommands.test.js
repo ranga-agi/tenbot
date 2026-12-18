@@ -635,6 +635,57 @@ describe('playerCommands', () => {
     });
   });
 
+  describe('tennisDesk configuration commands', () => {
+    it('should view and admin-update configuration via !tdconfig without affecting TennisRecord', async () => {
+      const fs = require('node:fs');
+      const tennisDeskConfig = require('../lib/ratingProviders/tennisDeskConfig');
+      const tennisRecordConfig = require('../lib/ratingProviders/tennisRecordConfig');
+      const { TENNIS_DESK_FILE } = require('../lib/paths');
+
+      const TD_GROUP = '120363403838804777@g.us';
+      const origDeskRaw = fs.existsSync(TENNIS_DESK_FILE) ? fs.readFileSync(TENNIS_DESK_FILE, 'utf8') : null;
+      const origTrTimeout = tennisRecordConfig.getTimeout();
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const metaCache = groupCommands.getGroupMetadataCache();
+      const origMetaTd = metaCache.get(TD_GROUP);
+      const tdMeta = {
+        id: TD_GROUP,
+        subject: 'TD Test Group',
+        participants: [
+          { id: 'admin_td@lid', admin: 'admin' },
+          { id: 'member_td@lid', admin: null }
+        ]
+      };
+      const sock = {
+        groupMetadata: async () => tdMeta
+      };
+
+      try {
+        groupsConfig.isSuperAdmin = () => false;
+        metaCache.set(TD_GROUP, tdMeta);
+        const viewRes = await handlePlayerCommand(sock, '!tdconfig', TD_GROUP, 'Member', 'member_td@lid');
+        assert.match(viewRes, /The Tennis Desk Configuration/);
+        assert.match(viewRes, /Request Pacing/);
+
+        const deniedRes = await handlePlayerCommand(sock, '!tdconfig set timeout=12000', TD_GROUP, 'Member', 'member_td@lid');
+        assert.match(deniedRes, /Only group admins can update The Tennis Desk configuration/);
+
+        const updatedRes = await handlePlayerCommand(sock, '!tdconfig set minGapMs=2200', TD_GROUP, 'Admin', 'admin_td@lid');
+        assert.match(updatedRes, /Updated The Tennis Desk configuration/);
+        assert.match(updatedRes, /2200ms min gap/);
+        assert.equal(tennisDeskConfig.getMinGapMs(), 2200);
+        assert.equal(tennisRecordConfig.getTimeout(), origTrTimeout);
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        if (origMetaTd) metaCache.set(TD_GROUP, origMetaTd);
+        else metaCache.delete(TD_GROUP);
+        if (origDeskRaw !== null) fs.writeFileSync(TENNIS_DESK_FILE, origDeskRaw, 'utf8');
+        else if (fs.existsSync(TENNIS_DESK_FILE)) fs.unlinkSync(TENNIS_DESK_FILE);
+        tennisDeskConfig.reloadConfig();
+      }
+    });
+  });
+
   describe('WhatsApp mention (@digits) resolution across namesStore, ratings, and freeform scores', () => {
     it('should resolve @digits mentions and freeform score reports to canonical LIDs and display names', () => {
       const fs = require('node:fs');
@@ -889,6 +940,155 @@ describe('playerCommands', () => {
         if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
         else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
         namesStore.reload();
+      }
+    });
+  });
+
+  describe('!ratingprovider and !refreshratings provider commands', () => {
+    it('views and updates group ratingProvider in group chat and DM, enforces admin permissions, and reports active provider in !refreshratings', async () => {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const tennisDesk = require('../lib/ratingProviders/tennisDesk');
+      const tennisRecord = require('../lib/ratingProviders/tennisRecord');
+      const ratingPacer = require('../lib/ratingProviders/ratingPacer');
+      const { GROUPS_FILE, DATA_DIR } = require('../lib/paths');
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+
+      const GROUP_A = '120363403838804881@g.us';
+      const GROUP_B = '120363403838804882@g.us';
+      const ADMIN_A = 'adminA881@lid';
+      const ADMIN_MULTI = 'adminMulti881@lid';
+      const MEMBER_A = 'memberA881@lid';
+
+      const origGroupsRaw = fs.existsSync(GROUPS_FILE) ? fs.readFileSync(GROUPS_FILE, 'utf-8') : null;
+      const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+      const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+      const origIsSuperAdmin = groupsConfig.isSuperAdmin;
+      const origDeskFetch = tennisDesk.fetchTennisDeskRating;
+      const origTrFetch = tennisRecord.fetchTennisRecordRating;
+      const metaCache = groupCommands.getGroupMetadataCache();
+      const origMetaA = metaCache.get(GROUP_A);
+      const origMetaB = metaCache.get(GROUP_B);
+
+      try {
+        groupsConfig.saveRawConfig({
+          defaults: { sport: 'tennis', courtBookingEnabled: false },
+          groups: {
+            [GROUP_A]: { name: 'Alpha Court' },
+            [GROUP_B]: { name: 'Beta Court', ratingProvider: 'tennisrecord' }
+          }
+        });
+        groupsConfig.isSuperAdmin = () => false;
+        ratingPacer.resetState();
+
+        metaCache.set(GROUP_A, {
+          id: GROUP_A,
+          subject: 'Alpha Court',
+          participants: [
+            { id: ADMIN_A, admin: 'admin' },
+            { id: ADMIN_MULTI, admin: 'admin' },
+            { id: MEMBER_A, admin: null }
+          ]
+        });
+        metaCache.set(GROUP_B, {
+          id: GROUP_B,
+          subject: 'Beta Court',
+          participants: [
+            { id: ADMIN_MULTI, admin: 'admin' }
+          ]
+        });
+
+        const sock = {
+          groupMetadata: async (jid) => metaCache.get(jid),
+          groupFetchAllParticipating: async () => ({
+            [GROUP_A]: metaCache.get(GROUP_A),
+            [GROUP_B]: metaCache.get(GROUP_B)
+          })
+        };
+
+        // 1. View in group chat (non-admin allowed to view, sees default The Tennis Desk)
+        const viewRes = await handlePlayerCommand(sock, '!ratingprovider', GROUP_A, 'Member', MEMBER_A);
+        assert.match(viewRes, /Alpha Court.*The Tennis Desk.*`thetennisdesk`.*global default/);
+        assert.match(viewRes, /Fallback: TennisRecord/);
+
+        // 2. Non-admin cannot change provider
+        const nonAdminSet = await handlePlayerCommand(sock, '!ratingprovider tennisrecord', GROUP_A, 'Member', MEMBER_A);
+        assert.match(nonAdminSet, /Only group admins can change the rating provider setting/);
+
+        // 3. Invalid provider value returns validation error
+        const invalidSet = await handlePlayerCommand(sock, '!ratingprovider utr', GROUP_A, 'AdminA', ADMIN_A);
+        assert.match(invalidSet, /Invalid rating provider/);
+
+        // 4. Admin updates group provider via !ratingprovider / !setratingprovider in group chat
+        const setTrRes = await handlePlayerCommand(sock, '!ratingprovider set tennisrecord', GROUP_A, 'AdminA', ADMIN_A);
+        assert.match(setTrRes, /Updated rating provider for \*Alpha Court\* to \*TennisRecord\* \(`tennisrecord`, with The Tennis Desk automatic fallback\)/);
+        assert.equal(groupsConfig.getRatingProvider(GROUP_A), 'tennisrecord');
+
+        // 5. Single-group admin via DM auto-resolves group and disables lookups with 'none'
+        const dmSingleRes = await handlePlayerCommand(sock, '!setratingprovider none', ADMIN_A, 'AdminA', ADMIN_A);
+        assert.match(dmSingleRes, /Disabled external rating lookups for \*Alpha Court\*/);
+        assert.equal(groupsConfig.getRatingProvider(GROUP_A), 'none');
+
+        // 6. Multi-group admin via DM must specify --group
+        const dmMultiPrompt = await handlePlayerCommand(sock, '!ratingprovider thetennisdesk', ADMIN_MULTI, 'AdminMulti', ADMIN_MULTI);
+        assert.match(dmMultiPrompt, /admin of multiple groups.*--group=/);
+
+        // 7. Reset via DM --group="Alpha Court" using !ratingprovider default
+        const dmResetRes = await handlePlayerCommand(sock, '!ratingprovider default --group="Alpha Court"', ADMIN_MULTI, 'AdminMulti', ADMIN_MULTI);
+        assert.match(dmResetRes, /Reset rating provider for \*Alpha Court\* to global default: \*The Tennis Desk\*/);
+        assert.equal(groupsConfig.getRatingProvider(GROUP_A), 'thetennisdesk');
+
+        // 8. !refreshratings reports The Tennis Desk vs TennisRecord.com per active group provider
+        fs.writeFileSync(NAMES_FILE, JSON.stringify({
+          'p1_881@lid': { name: 'Player One', fullName: 'Player One', groups: [GROUP_A] },
+          'p2_881@lid': { name: 'Player Two', fullName: 'Player Two', groups: [GROUP_B] }
+        }, null, 2));
+        namesStore.reload();
+        ratings.save({
+          players: {
+            'p1_881@lid': { name: 'Player One', rating: 3.5, tennisRecord: true, groups: [GROUP_A] },
+            'p2_881@lid': { name: 'Player Two', rating: 3.6, tennisRecord: true, groups: [GROUP_B] }
+          }
+        });
+        tennisDesk.fetchTennisDeskRating = async (name) => ({
+          success: true,
+          playerName: name,
+          rating: 3.85,
+          profileUrl: 'https://thetennisdesk.com/p/1',
+          location: 'San Jose, CA'
+        });
+        tennisRecord.fetchTennisRecordRating = async (name) => ({
+          success: true,
+          playerName: name,
+          rating: 3.9,
+          profileUrl: 'https://www.tennisrecord.com/adult/profile.aspx?playername=Player%20Two',
+          location: 'San Jose, CA'
+        });
+
+        const refreshTtdRes = await handlePlayerCommand(sock, '!refreshratings', GROUP_A, 'AdminA', ADMIN_A);
+        assert.match(refreshTtdRes, /Checked \d+ player\(s\) on The Tennis Desk: updated \d+ rating\(s\)\./);
+
+        const refreshTrRes = await handlePlayerCommand(sock, '!refreshratings', GROUP_B, 'AdminMulti', ADMIN_MULTI);
+        assert.match(refreshTrRes, /Checked \d+ player\(s\) on TennisRecord\.com: updated \d+ rating\(s\)\./);
+      } finally {
+        groupsConfig.isSuperAdmin = origIsSuperAdmin;
+        tennisDesk.fetchTennisDeskRating = origDeskFetch;
+        tennisRecord.fetchTennisRecordRating = origTrFetch;
+        ratingPacer.resetState();
+        if (origMetaA) metaCache.set(GROUP_A, origMetaA);
+        else metaCache.delete(GROUP_A);
+        if (origMetaB) metaCache.set(GROUP_B, origMetaB);
+        else metaCache.delete(GROUP_B);
+        if (origGroupsRaw !== null) fs.writeFileSync(GROUPS_FILE, origGroupsRaw, 'utf-8');
+        else if (fs.existsSync(GROUPS_FILE)) fs.unlinkSync(GROUPS_FILE);
+        groupsConfig.reloadConfig();
+        if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw, 'utf-8');
+        else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsRaw !== null) fs.writeFileSync(RATINGS_FILE, origRatingsRaw, 'utf-8');
+        else if (fs.existsSync(RATINGS_FILE)) fs.unlinkSync(RATINGS_FILE);
+        ratings.save(ratings.loadFromDisk());
       }
     });
   });

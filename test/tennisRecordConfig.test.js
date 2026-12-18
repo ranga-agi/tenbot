@@ -2,8 +2,8 @@ const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const tennisRecordConfig = require('../lib/tennisRecordConfig');
-const tennisRecord = require('../lib/tennisRecord');
+const tennisRecordConfig = require('../lib/ratingProviders/tennisRecordConfig');
+const tennisRecord = require('../lib/ratingProviders/tennisRecord');
 const { TENNIS_RECORD_FILE } = require('../lib/paths');
 
 describe('tennisRecordConfig', () => {

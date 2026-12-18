@@ -335,6 +335,7 @@ describe('help', () => {
       const ratingsHelp = helpText('ratings', noFeaturesAdminCaps);
       assert.equal(ratingsHelp.includes('!refreshratings'), false);
       assert.equal(ratingsHelp.includes('!trconfig'), false);
+      assert.equal(ratingsHelp.includes('!tdconfig'), false);
       assert.equal(ratingsHelp.includes('!certstatus'), false);
 
       const fullNameHelp = helpText('fullname', noFeaturesAdminCaps);
@@ -420,6 +421,31 @@ describe('help', () => {
         groupsConfig.isSuperAdmin = origIsSuper;
         groupsConfig.isGroupAllowed = origIsAllowed;
       }
+    });
+
+    it('scopes ratingProvider help accurately across member, admin, and superadmin capabilities', () => {
+      const memberRatingsHelp = helpText('ratings', { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false, tennisRecordEnabled: true });
+      assert.match(memberRatingsHelp, /!ratingprovider\b/);
+      assert.equal(memberRatingsHelp.includes('thetennisdesk|tennisrecord|none|default'), false);
+      assert.equal(memberRatingsHelp.includes('!setratingprovider'), false);
+
+      const memberSetProviderHelp = helpText('setratingprovider', { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false, tennisRecordEnabled: true });
+      assert.match(memberSetProviderHelp, /Unknown command/);
+
+      const adminProviderHelp = helpText('ratingprovider', { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false, tennisRecordEnabled: true });
+      assert.match(adminProviderHelp, /!ratingprovider \[thetennisdesk\|tennisrecord\|none\|default\]/);
+      assert.match(adminProviderHelp, /!setratingprovider/);
+      assert.match(adminProviderHelp, /!tdconfig/);
+
+      const memberOverview = helpText(null, { isGroup: true, isDM: false, isAdmin: false, isSuperAdmin: false, tennisRecordEnabled: true });
+      assert.match(memberOverview, /`!ratingprovider` – View active group rating provider/);
+
+      const adminOverview = helpText(null, { isGroup: true, isDM: false, isAdmin: true, isSuperAdmin: false, tennisRecordEnabled: true });
+      assert.match(adminOverview, /`!ratingprovider \[thetennisdesk\|tennisrecord\|none\|default\]`/);
+
+      const superAdminHelp = helpText('superadmin', { isGroup: false, isDM: true, isAdmin: true, isSuperAdmin: true });
+      assert.match(superAdminHelp, /ratingProvider="thetennisdesk"\|"tennisrecord"\|"none"\|"default"/);
+      assert.match(superAdminHelp, /!setgroupconfig Bot-testing ratingProvider=tennisrecord/);
     });
   });
 });
