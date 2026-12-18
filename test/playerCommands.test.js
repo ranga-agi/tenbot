@@ -382,6 +382,57 @@ describe('playerCommands', () => {
         }
       }
     });
+
+    it('formats tapered 4.0+ win updates cleanly in score confirmations without showing ▲ 0.00', () => {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { DATA_DIR } = require('../lib/paths');
+      const namesStore = require('../lib/names');
+      const ratings = require('../lib/ratings');
+      const stats = require('../lib/stats');
+      const GROUP_ID = '120363999000112233@g.us';
+      const NAMES_FILE = path.join(DATA_DIR, 'names.json');
+      const RATINGS_FILE = path.join(DATA_DIR, 'ratings.json');
+      const scoreFile = stats.getScoresFilePath(GROUP_ID);
+      const groupNamesFile = namesStore.getGroupFilePath(GROUP_ID);
+
+      const origNamesRaw = fs.existsSync(NAMES_FILE) ? fs.readFileSync(NAMES_FILE, 'utf-8') : null;
+      const origRatingsRaw = fs.existsSync(RATINGS_FILE) ? fs.readFileSync(RATINGS_FILE, 'utf-8') : null;
+      const origGroupNamesRaw = (groupNamesFile && fs.existsSync(groupNamesFile)) ? fs.readFileSync(groupNamesFile, 'utf-8') : null;
+      const origScoresRaw = fs.existsSync(scoreFile) ? fs.readFileSync(scoreFile, 'utf-8') : null;
+
+      try {
+        namesStore.save({
+          '401@lid': { name: 'Elena', fullName: 'Elena', groups: { [GROUP_ID]: {} } },
+          '402@lid': { name: 'Marcus', fullName: 'Marcus', groups: { [GROUP_ID]: {} } }
+        });
+        ratings.save({
+          players: {
+            '401@lid': { rating: 4.2, locallyModified: true },
+            '402@lid': { rating: 4.2, locallyModified: true }
+          }
+        });
+
+        const msg = handleScoreCommand('!score Elena vs Marcus 6-4', GROUP_ID);
+        // Elena moves 4.200 -> 4.204 (visually 4.20 -> 4.20 (▲ <0.01)), Marcus drops full -0.020
+        assert.match(msg, /Elena: 4\.20 → 4\.20 \(▲ <0\.01\)/);
+        assert.match(msg, /Marcus: 4\.20 → 4\.18 \(▼ 0\.02\)/);
+        assert.equal(ratings.getRating('401@lid', null, GROUP_ID), 4.204);
+      } finally {
+        if (origScoresRaw !== null) fs.writeFileSync(scoreFile, origScoresRaw);
+        else if (fs.existsSync(scoreFile)) fs.unlinkSync(scoreFile);
+        if (origGroupNamesRaw !== null && groupNamesFile) fs.writeFileSync(groupNamesFile, origGroupNamesRaw);
+        else if (groupNamesFile && fs.existsSync(groupNamesFile)) fs.unlinkSync(groupNamesFile);
+        if (origNamesRaw !== null) fs.writeFileSync(NAMES_FILE, origNamesRaw);
+        else if (fs.existsSync(NAMES_FILE)) fs.unlinkSync(NAMES_FILE);
+        namesStore.reload();
+        if (origRatingsRaw !== null) ratings.save(JSON.parse(origRatingsRaw));
+        else if (fs.existsSync(RATINGS_FILE)) {
+          fs.unlinkSync(RATINGS_FILE);
+          ratings.save({ players: {} });
+        }
+      }
+    });
   });
 
   describe('splitScoreCommandEntries', () => {

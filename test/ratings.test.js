@@ -88,6 +88,136 @@ describe('ratings', () => {
       assert.equal(resAt4.sets.length, 1);
       assert.ok(resAt4.changes[0].delta > 0);
     });
+
+    it('stores 3-decimal ratings internally while formatting 2 decimals and applying tapered upward dampening at 4.0+', () => {
+      const fs = require('node:fs');
+      const ratings = require('../lib/ratings');
+      const origRatingsExists = fs.existsSync(ratings.RATINGS_FILE);
+      const origRatingsContent = origRatingsExists ? fs.readFileSync(ratings.RATINGS_FILE, 'utf-8') : null;
+
+      try {
+        ratings.save({ players: {} });
+
+        // Visual formatter always floors 3rd decimal digit to 2 decimal places
+        assert.equal(ratings.formatRating(3.999), '3.99');
+        assert.equal(ratings.formatRating(4.004), '4.00');
+        assert.equal(ratings.formatRating(4.005), '4.00');
+        assert.equal(ratings.formatRating(4.009), '4.00');
+        assert.equal(ratings.formatRating(4.208), '4.20');
+        assert.equal(ratings.formatRating(4.356), '4.35');
+
+        // 1. Under 4.0 gets full speed (1.0x)
+        ratings.setRating('UnderFour', 3.98);
+        ratings.setRating('OppA', 3.98);
+        const underRes = ratings.applyResult(['UnderFour'], ['OppA'], [[6, 4]]);
+        assert.equal(underRes.changes[0].from, 3.98);
+        assert.equal(underRes.changes[0].to, 4.0);
+        assert.equal(underRes.changes[0].delta, 0.02);
+        assert.equal(underRes.changes[1].delta, -0.02);
+
+        // 2. 4.00 - 4.19 tier gets 0.35x upward gain; accumulates in 0.001 steps across wins
+        ratings.setRating('Tier400', 4.0);
+        ratings.setRating('Tier400Opp', 4.0);
+        const res400a = ratings.applyResult(['Tier400'], ['Tier400Opp'], [[6, 4]]);
+        // base 0.020 * 0.35 = 0.007 -> 4.007 (floored visually to 4.00); loser still drops full -0.020
+        assert.equal(res400a.changes[0].to, 4.007);
+        assert.equal(res400a.changes[0].delta, 0.007);
+        assert.equal(ratings.formatRating(res400a.changes[0].to), '4.00');
+        assert.equal(res400a.changes[1].to, 3.98);
+        assert.equal(res400a.changes[1].delta, -0.02);
+
+        // Second 6-4 win at 4.007 crosses 4.010 -> visually ticks up to 4.01
+        ratings.setRating('Tier400Opp', 4.0);
+        const res400b = ratings.applyResult(['Tier400'], ['Tier400Opp'], [[6, 4]]);
+        assert.equal(res400b.changes[0].from, 4.007);
+        assert.equal(res400b.changes[0].to, 4.014);
+        assert.equal(ratings.formatRating(res400b.changes[0].to), '4.01');
+        assert.equal(res400b.changes[0].delta, 0.007);
+
+        // 3. 4.20 - 4.34 tier gets 0.20x upward gain
+        ratings.setRating('Tier420', 4.2);
+        ratings.setRating('Tier420Opp', 4.2);
+        const res420 = ratings.applyResult(['Tier420'], ['Tier420Opp'], [[6, 4]]);
+        // base 0.020 * 0.20 = 0.004 -> 4.204 (visually 4.20 until next win crosses .205)
+        assert.equal(res420.changes[0].to, 4.204);
+        assert.equal(res420.changes[0].delta, 0.004);
+        assert.equal(ratings.formatRating(res420.changes[0].to), '4.20');
+        assert.equal(res420.changes[1].delta, -0.02);
+
+        // 4. 4.35+ tier gets 0.10x upward gain
+        ratings.setRating('Tier435', 4.35);
+        ratings.setRating('Tier435Opp', 4.35);
+        const res435 = ratings.applyResult(['Tier435'], ['Tier435Opp'], [[6, 4], [7, 6]]);
+        // Set 1 (6-4): 0.020 * 0.10 = 0.002 -> 4.352
+        // Set 2 (7-6): 0.010 * 0.10 = 0.001 -> 4.353
+        assert.equal(res435.changes[0].to, 4.353);
+        assert.equal(res435.changes[0].delta, 0.003);
+        assert.equal(res435.changes[1].delta, -0.03);
+
+        // 5. Doubles per-player upward-only: 4.10+ partner is dampened, <4.0 partner gets full gain, losers lose full speed
+        ratings.setRating('HighPartner', 4.1);
+        ratings.setRating('LowPartner', 3.6);
+        ratings.setRating('LoseOpp1', 3.8);
+        ratings.setRating('LoseOpp2', 3.8);
+        const dblRes = ratings.applyResult(
+          ['HighPartner', 'LowPartner'],
+          ['LoseOpp1', 'LoseOpp2'],
+          [[6, 3]]
+        );
+        // margin 3 -> base 0.030; HighPartner gets Math.round(30 * 0.35) = +0.011; LowPartner gets +0.030; losers lose -0.030
+        assert.equal(dblRes.changes.find((c) => c.name === 'HighPartner').delta, 0.011);
+        assert.equal(dblRes.changes.find((c) => c.name === 'HighPartner').to, 4.111);
+        assert.equal(dblRes.changes.find((c) => c.name === 'LowPartner').delta, 0.03);
+        assert.equal(dblRes.changes.find((c) => c.name === 'LowPartner').to, 3.63);
+        assert.equal(dblRes.changes.find((c) => c.name === 'LoseOpp1').delta, -0.03);
+        assert.equal(dblRes.changes.find((c) => c.name === 'LoseOpp2').delta, -0.03);
+
+        // 6. Losses for 4.0+ players remain full speed
+        ratings.setRating('HighLoser', 4.25);
+        ratings.setRating('EqualOpp', 4.25);
+        const lossRes = ratings.applyResult(['EqualOpp'], ['HighLoser'], [[6, 4]]);
+        assert.equal(lossRes.changes.find((c) => c.name === 'EqualOpp').delta, 0.004);
+        assert.equal(lossRes.changes.find((c) => c.name === 'HighLoser').delta, -0.02);
+        assert.equal(lossRes.changes.find((c) => c.name === 'HighLoser').to, 4.23);
+
+        // 7. Upsets by a 4.0+ winner are also tapered per-player while higher-rated loser drops full baseMove
+        ratings.setRating('UpsetHigh', 4.05);
+        ratings.setRating('FavoredTop', 4.45);
+        const upsetRes = ratings.applyResult(['UpsetHigh'], ['FavoredTop'], [[6, 0]]);
+        // gap 0.40, fraction 6/12=0.5 -> baseMove = (0.40/2)*0.5 = 0.100; UpsetHigh 0.35x = +0.035; FavoredTop = -0.100
+        assert.equal(upsetRes.changes[0].delta, 0.035);
+        assert.equal(upsetRes.changes[0].to, 4.085);
+        assert.equal(upsetRes.changes[1].delta, -0.1);
+        assert.equal(upsetRes.changes[1].to, 4.35);
+
+        // 8. revertResult restores exact 3-decimal ratings
+        ratings.revertResult(upsetRes.changes);
+        assert.equal(ratings.getRating('UpsetHigh'), 4.05);
+        assert.equal(ratings.getRating('FavoredTop'), 4.45);
+
+        // 9. Multi-set match crossing 4.000 applies full gain until >= 4.000, then tapers subsequent sets
+        ratings.setRating('CrossPlayer', 3.99);
+        ratings.setRating('CrossOpp', 3.99);
+        const crossRes = ratings.applyResult(['CrossPlayer'], ['CrossOpp'], [[6, 4], [6, 2]]);
+        // Set 1 (6-4): 3.990 < 4.000 -> +0.020 -> 4.010
+        // Set 2 (6-2): 4.010 >= 4.000 -> 0.040 * 0.35 = +0.014 -> 4.024
+        assert.equal(crossRes.changes[0].to, 4.024);
+        assert.equal(crossRes.changes[0].delta, 0.034);
+
+        // 10. Clamps cleanly at MAX_RATING (4.5)
+        ratings.setRating('NearMax', 4.499);
+        ratings.setRating('MaxOpp', 4.4);
+        const capRes = ratings.applyResult(['NearMax'], ['MaxOpp'], [[6, 0]]);
+        assert.equal(capRes.changes[0].to, ratings.MAX_RATING);
+      } finally {
+        if (origRatingsExists && origRatingsContent !== null) {
+          fs.writeFileSync(ratings.RATINGS_FILE, origRatingsContent, 'utf-8');
+        } else if (fs.existsSync(ratings.RATINGS_FILE)) {
+          fs.unlinkSync(ratings.RATINGS_FILE);
+        }
+        ratings.load().players = ratings.loadFromDisk().players;
+      }
+    });
   });
 
   describe("tennisRecord location classification", () => {

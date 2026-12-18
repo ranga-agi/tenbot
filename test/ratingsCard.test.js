@@ -428,6 +428,59 @@ describe('Adaptive Ratings Infographics (!ratings)', () => {
     assert.equal(scoutOutsider.image, undefined);
   });
 
+  it('accumulates 3-decimal match deltas across 30d window while displaying 2-decimal ratings cleanly', async () => {
+    const pHigh = '920000001@lid';
+    const pOpp = '920000002@lid';
+    const pSub = '920000003@lid';
+    namesStore.setName(pHigh, 'High Climber', [], '14085552001@s.whatsapp.net', 'High Climber');
+    namesStore.setName(pOpp, 'Steady Opp', [], '14085552002@s.whatsapp.net', 'Steady Opp');
+    namesStore.setName(pSub, 'Micro Mover', [], '14085552003@s.whatsapp.net', 'Micro Mover');
+    namesStore.setGroupMembers(GROUP_A, [
+      { id: '14085552001@s.whatsapp.net', lid: pHigh, name: 'High Climber' },
+      { id: '14085552002@s.whatsapp.net', lid: pOpp, name: 'Steady Opp' },
+      { id: '14085552003@s.whatsapp.net', lid: pSub, name: 'Micro Mover' }
+    ]);
+    ratings.save({
+      players: {
+        [pHigh]: { rating: 4.212, locallyModified: true },
+        [pOpp]: { rating: 4.18, locallyModified: true },
+        [pSub]: { rating: 4.208, locallyModified: true }
+      }
+    });
+    stats.recordMatch([pHigh], [pOpp], '6-4', {
+      chatId: GROUP_A,
+      date: new Date().toISOString(),
+      ratingChanges: [
+        { id: pHigh, name: 'High Climber', from: 4.200, to: 4.206, delta: 0.006 }
+      ]
+    });
+    stats.recordMatch([pHigh], [pOpp], '6-4', {
+      chatId: GROUP_A,
+      date: new Date().toISOString(),
+      ratingChanges: [
+        { id: pHigh, name: 'High Climber', from: 4.206, to: 4.212, delta: 0.006 }
+      ]
+    });
+    stats.recordMatch([pSub], [pOpp], '6-4', {
+      chatId: GROUP_A,
+      date: new Date().toISOString(),
+      ratingChanges: [
+        { id: pSub, name: 'Micro Mover', from: 4.200, to: 4.208, delta: 0.008 }
+      ]
+    });
+
+    const groupRes = await ratingsCard.handleRatingsCommand({ chatId: GROUP_A });
+    const highRow = groupRes.data.rows.find((r) => r.id === pHigh);
+    const subRow = groupRes.data.rows.find((r) => r.id === pSub);
+    assert.equal(highRow.delta, 0.012);
+    assert.equal(subRow.delta, 0.008);
+    // Rating floored to 2 decimal places (4.212 -> 4.21, 4.208 -> 4.20), 30d delta floored cleanly (0.012 -> +0.01, 0.008 -> <0.01)
+    assert.match(groupRes.svg, /4\.21/);
+    assert.match(groupRes.svg, /4\.20/);
+    assert.match(groupRes.svg, /▲ \+0\.01/);
+    assert.match(groupRes.svg, /▲ &lt;0\.01/);
+  });
+
   it('labels The Tennis Desk (TTD), TennisRecord (TR), and LOCAL rating sources accurately', () => {
     const pTtdLid = '910000001@lid';
     const pTrLid = '910000002@lid';
