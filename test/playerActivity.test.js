@@ -344,14 +344,24 @@ describe('playerActivity', () => {
       playerActivity.recordPlayed('Alice', '2026-11-06T19:00:00.000Z', 'chat1');
       playerActivity.recordPlayed('OldPlayer', '2026-08-01T19:00:00.000Z', 'chat1');
 
-      const actReply = await playerCommands.handlePlayerCommand(null, '!activity Alice', 'chat1', 'Me');
+      const actImgReply = await playerCommands.handlePlayerCommand(null, '!activity Alice', 'chat1', 'Me');
+      assert.ok(actImgReply && Buffer.isBuffer(actImgReply.image));
+
+      const actReply = await playerCommands.handlePlayerCommand(null, '!activity Alice --text', 'chat1', 'Me');
       assert.ok(actReply && actReply.includes('Activity for Alice'));
+
+      const actGroupTextReply = await playerCommands.handlePlayerCommand(null, '!activity --text', 'chat1', 'Me');
+      assert.ok(actGroupTextReply && actGroupTextReply.includes('Player Activity Log'));
 
       const latestReply = await playerCommands.handlePlayerCommand(null, '!latestactivity Alice', 'chat1', 'Me');
       assert.ok(latestReply && latestReply.includes('Latest Activity for Alice'));
+      const latestTextFlagReply = await playerCommands.handlePlayerCommand(null, '!latestactivity Alice --text', 'chat1', 'Me');
+      assert.ok(latestTextFlagReply && latestTextFlagReply.includes('Latest Activity for Alice'));
 
       const inactiveReply = await playerCommands.handlePlayerCommand(null, '!inactive 30d', 'chat1', 'Me');
       assert.ok(inactiveReply && inactiveReply.includes('Inactive Players'));
+      const inactiveTextFlagReply = await playerCommands.handlePlayerCommand(null, '!inactive 30d --text', 'chat1', 'Me');
+      assert.ok(inactiveTextFlagReply && inactiveTextFlagReply.includes('Inactive Players'));
     });
 
     it('should execute player activity tools in executePlayerTool', async () => {

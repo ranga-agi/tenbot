@@ -1414,6 +1414,7 @@ if (require.main === module) {
   stats.migrateDefMatchesToVs();
   stats.migrateSlashRecordedMatches();
   stats.migrateScoresToCanonicalIds();
+  playerActivity.syncRecordedScoresToActivity();
   pollCommands.cleanupExpiredPolls(getPollContext());
   setInterval(() => {
     pollCommands.cleanupExpiredPolls(getPollContext());
