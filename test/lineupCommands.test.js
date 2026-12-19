@@ -1610,5 +1610,334 @@ COURT 5 - Anupam - Som - Vik - VJ`;
         }
       });
     });
+
+    describe('Full & partial manual lineup parsing, silent court corrections, placeholders, and mentions', () => {
+      it('parses standalone court headers, multiline vs, placeholders (?, need 1, TBD), and multi-word roster mentions', () => {
+        const { parseLineup } = require('../lib/lineupParser');
+        const { expandMentionsInLineupText } = require('../lib/commands/lineupCommands');
+        const namesStore = require('../lib/names');
+
+        // 1. Standalone court header line above players
+        const twoLine = parseLineup('Court 2\nEve & Bob vs Grace & Henry');
+        assert.ok(twoLine);
+        assert.equal(twoLine.hasExplicitCourtNumbers, true);
+        assert.equal(twoLine.sets[0].courts[0].court, 2);
+        assert.deepEqual(twoLine.sets[0].courts[0].teamA, ['Eve', 'Bob']);
+        assert.deepEqual(twoLine.sets[0].courts[0].teamB, ['Grace', 'Henry']);
+
+        // 2. Multiline "vs" split
+        const multiVs = parseLineup('Court 3\nAlice & Dave\nvs\nCharlie & Frank');
+        assert.ok(multiVs);
+        assert.equal(multiVs.sets[0].courts[0].court, 3);
+        assert.deepEqual(multiVs.sets[0].courts[0].teamA, ['Alice', 'Dave']);
+        assert.deepEqual(multiVs.sets[0].courts[0].teamB, ['Charlie', 'Frank']);
+
+        // 3. Explicit open-spot placeholders ("?", "(need 1)", "TBD")
+        const qPlaceholder = parseLineup('Court 5 7pm: Alice & Bob vs Charlie & ?');
+        assert.ok(qPlaceholder);
+        assert.equal(qPlaceholder.hasExplicitPlaceholders, true);
+        assert.deepEqual(qPlaceholder.players, ['Alice', 'Bob', 'Charlie']);
+        assert.deepEqual(qPlaceholder.sets[0].courts[0].teamB, ['Charlie', 'TBD']);
+
+        const needOne = parseLineup('Court 5: Alice & Bob vs Charlie (need 1)');
+        assert.ok(needOne);
+        assert.equal(needOne.hasExplicitPlaceholders, true);
+        assert.deepEqual(needOne.players, ['Alice', 'Bob', 'Charlie']);
+        assert.deepEqual(needOne.sets[0].courts[0].teamB, ['Charlie', 'TBD']);
+
+        const singlesOpen = parseLineup('Court 1: Alice vs TBD');
+        assert.ok(singlesOpen);
+        assert.equal(singlesOpen.type, 'singles');
+        assert.equal(singlesOpen.hasExplicitPlaceholders, true);
+        assert.deepEqual(singlesOpen.players, ['Alice']);
+        assert.deepEqual(singlesOpen.sets[0].courts[0].teamB, ['TBD']);
+
+        // 4. Expand @digits WhatsApp mentions and parse multi-word roster players cleanly
+        const lid1 = '991100010001@lid';
+        const lid2 = '991100010002@lid';
+        const lid3 = '991100010003@lid';
+        const lid4 = '991100010004@lid';
+        namesStore.setName(lid1, 'Srinivas Chinnamalli');
+        namesStore.setName(lid2, 'Vikram Takru');
+        namesStore.setName(lid3, 'Ghufran Ahmed');
+        namesStore.setName(lid4, 'Pramod Immaneni');
+        const expanded = expandMentionsInLineupText(
+          'Court 6: @991100010001 @991100010002 vs @991100010003 @991100010004',
+          null,
+          null
+        );
+        assert.equal(expanded, 'Court 6: Srinivas Chinnamalli Vikram Takru vs Ghufran Ahmed Pramod Immaneni');
+        const parsedMentions = parseLineup(expanded, ['Srinivas Chinnamalli', 'Vikram Takru', 'Ghufran Ahmed', 'Pramod Immaneni']);
+        assert.ok(parsedMentions);
+        assert.equal(parsedMentions.sets[0].courts[0].court, 6);
+        assert.deepEqual(parsedMentions.sets[0].courts[0].teamA, ['Srinivas Chinnamalli', 'Vikram Takru']);
+        assert.deepEqual(parsedMentions.sets[0].courts[0].teamB, ['Ghufran Ahmed', 'Pramod Immaneni']);
+      });
+
+      it('handles silent court correction/swap and player substitution without change keyword via handleGroupLineup', async () => {
+        const { handleGroupLineup } = require('../index');
+        const pairHistory = require('../lib/pairHistory');
+        const groupJid = '120363888888888811@g.us';
+        pairHistory.reset(groupJid);
+
+        const poll = {
+          remoteJid: groupJid,
+          name: 'Evening Doubles 7pm',
+          when: 'Today 7:00pm',
+          size: 8,
+          status: 'resolved',
+          lineupGeneration: 'manual',
+          manualLineupPosted: true,
+          manualLineupText: 'Court 1: Alice & Dave vs Charlie & Frank\nCourt 2: Eve & Henry vs Grace & Bob',
+          lastPlayers: ['Alice', 'Dave', 'Charlie', 'Frank', 'Eve', 'Henry', 'Grace', 'Bob'],
+          lastSchedule: {
+            type: 'doubles',
+            time: '7:00pm',
+            players: ['Alice', 'Dave', 'Charlie', 'Frank', 'Eve', 'Henry', 'Grace', 'Bob'],
+            sets: [{
+              set: 1,
+              courts: [
+                { court: 1, teamA: ['Alice', 'Dave'], teamB: ['Charlie', 'Frank'], ballDuty: { court: '1', playerId: 'Alice', playerName: 'Alice' } },
+                { court: 2, teamA: ['Eve', 'Henry'], teamB: ['Grace', 'Bob'], ballDuty: { court: '2', playerId: 'Henry', playerName: 'Henry' } }
+              ]
+            }]
+          }
+        };
+
+        const ctx = {
+          activePolls: new Map([['poll_2ct', poll]]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_2ct']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+        const reactions = [];
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async (jid, payload) => {
+            if (payload?.react) reactions.push(payload.react.text);
+            return { key: { id: 'r_upsert' } };
+          }
+        };
+
+        try {
+          // 1. Silent swap on Court 2 (no "change" keyword, Court 2 on its own header line)
+          const handled1 = await handleGroupLineup(
+            mockSock,
+            'Court 2\nEve & Bob vs Grace & Henry',
+            groupJid,
+            'Eve',
+            { key: { remoteJid: groupJid, id: 'm_swap_1' } },
+            ctx
+          );
+          assert.equal(handled1, true);
+          assert.equal(poll.lastSchedule.sets[0].courts.length, 2, 'should update Court 2 in place instead of creating Court 3');
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[0].teamA, ['Alice', 'Dave']);
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[0].teamB, ['Charlie', 'Frank']);
+          assert.equal(poll.lastSchedule.sets[0].courts[0].ballDuty.playerName, 'Alice');
+          assert.equal(poll.lastSchedule.sets[0].courts[1].court, 2);
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[1].teamA, ['Eve', 'Bob']);
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[1].teamB, ['Grace', 'Henry']);
+          assert.equal(poll.lastSchedule.sets[0].courts[1].ballDuty.playerName, 'Henry');
+
+          // 2. Player substitution on Court 2 (ZackSub replaces Henry who had Ball Duty)
+          const handled2 = await handleGroupLineup(
+            mockSock,
+            'Court 2\nEve & Bob vs Grace & ZackSub',
+            groupJid,
+            'Eve',
+            { key: { remoteJid: groupJid, id: 'm_sub_2' } },
+            ctx
+          );
+          assert.equal(handled2, true);
+          assert.equal(poll.lastSchedule.sets[0].courts.length, 2);
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[1].teamB, ['Grace', 'ZackSub']);
+          assert.equal(poll.lastPlayers.includes('Henry'), false, 'subbed-out player should be removed from lastPlayers');
+          assert.equal(poll.lastPlayers.includes('ZackSub'), true, 'subbed-in player should be included in lastPlayers');
+          assert.notEqual(poll.lastSchedule.sets[0].courts[1].ballDuty.playerName, 'Henry');
+          assert.ok(['Eve', 'Bob', 'Grace', 'ZackSub'].includes(poll.lastSchedule.sets[0].courts[1].ballDuty.playerName));
+          assert.equal(reactions.length, 2);
+        } finally {
+          pairHistory.reset(groupJid);
+          for (const sub of ['pair-history', 'player-activity']) {
+            const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+
+      it('merges court-by-court posts and separate Set 2 posts automatically without --append', async () => {
+        const { handleGroupLineup } = require('../index');
+        const pairHistory = require('../lib/pairHistory');
+        const groupJid = '120363888888888812@g.us';
+        pairHistory.reset(groupJid);
+
+        const poll = {
+          remoteJid: groupJid,
+          name: 'Incremental 8p Doubles',
+          when: 'Tomorrow 7:00pm',
+          size: 8,
+          status: 'active',
+          lineupGeneration: 'manual',
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave', 'Eve', 'Frank', 'Grace', 'Henry'],
+          lastSchedule: null
+        };
+        const ctx = {
+          activePolls: new Map([['poll_inc', poll]]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_inc']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async () => ({ key: { id: 'r_inc' } })
+        };
+
+        try {
+          // 1. Court 1 posted first -> keeps poll active (4/8)
+          await handleGroupLineup(
+            mockSock,
+            'Court 1: Alice & Bob vs Charlie & Dave',
+            groupJid,
+            'Alice',
+            { key: { remoteJid: groupJid, id: 'inc_1' } },
+            ctx
+          );
+          assert.equal(poll.status, 'active');
+          assert.equal(poll.lastSchedule.sets[0].courts.length, 1);
+          assert.equal(poll.lastPlayers.length, 4);
+
+          // 2. Court 2 posted later without --append -> merges alongside Court 1 and resolves poll (8/8)
+          await handleGroupLineup(
+            mockSock,
+            'Court 2\nEve & Frank vs Grace & Henry',
+            groupJid,
+            'Eve',
+            { key: { remoteJid: groupJid, id: 'inc_2' } },
+            ctx
+          );
+          assert.equal(poll.status, 'resolved');
+          assert.equal(poll.lastSchedule.sets[0].courts.length, 2);
+          assert.equal(poll.lastPlayers.length, 8);
+
+          // 3. Set 2 posted later without --append -> adds Set 2 while keeping Set 1 intact
+          await handleGroupLineup(
+            mockSock,
+            'Set 2:\nCourt 1: Alice & Charlie vs Bob & Dave',
+            groupJid,
+            'Alice',
+            { key: { remoteJid: groupJid, id: 'inc_3' } },
+            ctx
+          );
+          assert.equal(poll.lastSchedule.sets.length, 2);
+          assert.equal(poll.lastSchedule.sets[0].courts.length, 2);
+          assert.equal(poll.lastSchedule.sets[1].set, 2);
+          assert.deepEqual(poll.lastSchedule.sets[1].courts[0].teamA, ['Alice', 'Charlie']);
+        } finally {
+          pairHistory.reset(groupJid);
+          for (const sub of ['pair-history', 'player-activity']) {
+            const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+
+      it('preserves explicit open-spot placeholders without auto-reconciling creator/TBD ball duty, and excludes already-seated creator on Court 2', async () => {
+        const { handleGroupLineup } = require('../index');
+        const pairHistory = require('../lib/pairHistory');
+        const groupJid = '120363888888888813@g.us';
+        pairHistory.reset(groupJid);
+
+        const poll = {
+          remoteJid: groupJid,
+          name: 'Open Spot Poll',
+          when: 'Tomorrow 8:00pm',
+          size: 4,
+          status: 'active',
+          lineupGeneration: 'manual',
+          creator: { name: 'Pramod', jid: 'pramod@s.whatsapp.net' },
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Pramod'],
+          lastSchedule: null
+        };
+        const poll8 = {
+          remoteJid: groupJid,
+          name: 'Two Court Poll',
+          when: 'Tomorrow 6:00pm',
+          size: 8,
+          status: 'active',
+          lineupGeneration: 'manual',
+          creator: { name: 'Alice', jid: 'alice@s.whatsapp.net' },
+          lastPlayers: ['Alice', 'Bob', 'Charlie', 'Dave', 'Eve', 'Frank', 'Grace', 'Henry'],
+          lastSchedule: {
+            type: 'doubles',
+            time: '6:00pm',
+            players: ['Alice', 'Bob', 'Charlie', 'Dave'],
+            sets: [{ set: 1, courts: [{ court: 1, teamA: ['Alice', 'Bob'], teamB: ['Charlie', 'Dave'] }] }]
+          }
+        };
+        const ctx = {
+          activePolls: new Map([
+            ['poll_open_tbd', poll],
+            ['poll_two_ct', poll8]
+          ]),
+          latestPollIdByChat: new Map([[groupJid, 'poll_open_tbd']]),
+          persistPolls: () => {},
+          messageStore: new Map()
+        };
+        const mockSock = {
+          user: { id: 'bot@s.whatsapp.net' },
+          sendMessage: async () => ({ key: { id: 'r_tbd' } })
+        };
+
+        try {
+          // 1. "(need 1)" keeps TBD and does NOT auto-add poll creator Pramod, keeps poll active, and avoids TBD ball duty
+          await handleGroupLineup(
+            mockSock,
+            'Court 1 8pm: Alice & Bob vs Charlie (need 1)',
+            groupJid,
+            'Alice',
+            { key: { remoteJid: groupJid, id: 'tbd_1' } },
+            ctx
+          );
+          assert.equal(poll.status, 'active');
+          assert.deepEqual(poll.lastPlayers, ['Alice', 'Bob', 'Charlie']);
+          assert.deepEqual(poll.lastSchedule.sets[0].courts[0].teamB, ['Charlie', 'TBD']);
+          assert.notEqual(poll.lastSchedule.sets[0].courts[0].ballDuty?.playerName, 'TBD');
+          assert.ok(['Alice', 'Bob', 'Charlie'].includes(poll.lastSchedule.sets[0].courts[0].ballDuty?.playerName));
+
+          // 2. Quoted poll targeting works even when guests/subs have low voter overlap
+          const quotedMsg = {
+            key: { remoteJid: groupJid, id: 'quoted_guest_1' },
+            message: {
+              extendedTextMessage: {
+                text: 'Court 1: GuestAlpha & GuestBeta vs GuestGamma & GuestDelta',
+                contextInfo: { stanzaId: 'poll_open_tbd' }
+              }
+            }
+          };
+          await handleGroupLineup(mockSock, 'Court 1: GuestAlpha & GuestBeta vs GuestGamma & GuestDelta', groupJid, 'Alice', quotedMsg, ctx);
+          assert.equal(poll.status, 'resolved');
+          assert.deepEqual(poll.lastPlayers, ['GuestAlpha', 'GuestBeta', 'GuestGamma', 'GuestDelta']);
+
+          // 3. Reconciling 3-player Court 2 when creator Alice is already on Court 1 picks Henry instead of duplicating Alice
+          await handleGroupLineup(
+            mockSock,
+            'Court 2 6pm: Eve & Frank vs Grace',
+            groupJid,
+            'Alice',
+            { key: { remoteJid: groupJid, id: 'reconcile_ct2' } },
+            ctx
+          );
+          assert.equal(poll8.status, 'resolved');
+          assert.deepEqual(poll8.lastSchedule.sets[0].courts[1].teamB, ['Grace', 'Henry']);
+          assert.equal(poll8.lastPlayers.filter((p) => p === 'Alice').length, 1);
+        } finally {
+          pairHistory.reset(groupJid);
+          for (const sub of ['pair-history', 'player-activity']) {
+            const fp = path.join(DATA_DIR, sub, `${groupJid}.json`);
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+          }
+        }
+      });
+    });
   });
 });

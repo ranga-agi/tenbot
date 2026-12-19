@@ -718,16 +718,35 @@ async function handleGroupLineup(sock, text, chatId, sender, msg, context) {
   if (!hasActivePollForLineup) return null;
 
   // Try manual parsing first to check if message has matchups as it is cheaper
-  let manualLineup = parseLineup(text, playerCommands.knownPlayers(chatId, context.activePolls));
+  const expandedText = typeof lineupCommands.expandMentionsInLineupText === 'function'
+    ? lineupCommands.expandMentionsInLineupText(text, chatId, msg)
+    : text;
+  let manualLineup = parseLineup(expandedText, playerCommands.knownPlayers(chatId, context.activePolls));
 
   // Try LLM detection if manual parsing fails due to complexity of message
   if (!manualLineup) {
     console.log(`[lineup] Matchup hint detected in "${text}" (sender: ${sender}). Calling parseLineupWithLLM...`);
-    manualLineup = await lineupCommands.parseLineupWithLLM(text, chatId, context.activePolls, sender);
+    manualLineup = await lineupCommands.parseLineupWithLLM(expandedText, chatId, context.activePolls, sender);
   }
 
   if (manualLineup) {
-    await lineupCommands.handleManualLineup(sock, chatId, sender, manualLineup, msg, text, context);
+    const quotedTarget = typeof lineupCommands.extractQuotedPollTarget === 'function'
+      ? lineupCommands.extractQuotedPollTarget({
+          msg,
+          chatId,
+          activePolls: context.activePolls,
+          messageStore: context.messageStore
+        })
+      : null;
+    const handleOptions = quotedTarget
+      ? {
+          targetPollId: quotedTarget.targetPollId,
+          targetPollState: quotedTarget.targetPollState,
+          targetSlot: quotedTarget.targetSlot,
+          matchInfo: quotedTarget.matchInfo
+        }
+      : {};
+    await lineupCommands.handleManualLineup(sock, chatId, sender, manualLineup, msg, expandedText, context, handleOptions);
     return true;
   }
 
