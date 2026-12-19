@@ -7,7 +7,7 @@ describe('claudeTools', () => {
     assert(Array.isArray(CLAUDE_TOOLS));
     assert(Array.isArray(CACHED_CLAUDE_TOOLS));
     assert.equal(CLAUDE_TOOLS.length, CACHED_CLAUDE_TOOLS.length);
-    assert.equal(CLAUDE_TOOLS.length, 65);
+    assert.equal(CLAUDE_TOOLS.length, 67);
   });
 
   it('should ensure each tool has name, description, and valid input_schema', () => {
@@ -53,6 +53,8 @@ describe('claudeTools', () => {
       'delete_score',
       'get_leaderboard',
       'get_player_stats',
+      'get_daily_trend',
+      'get_monthly_trend',
       'get_head_to_head',
       'get_matchup_odds',
       'get_ball_duty',
