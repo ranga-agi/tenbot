@@ -147,30 +147,30 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
   });
 
   describe('computeTrendWindowStats', () => {
-    it('computes 31-day daily breakdown across month boundaries with rating progression & weekday/weekend split', () => {
+    it('computes current calendar month daily breakdown with rating seeding, future days, & weekday/weekend split', () => {
+      // Now = Wednesday Dec 16, 2026 -> current month is Dec 1..31, 2026 (elapsed = 16 days)
       stats.saveGroupScores(GROUP_A, [
-        // Pre-window match on Nov 10 -> seeds startRating at 3.74
+        // Prior-month match on Nov 30 -> excluded from December stats, seeds startRating at 3.74
         {
           id: 'pre1',
-          date: '2026-11-10T18:00:00Z',
+          date: '2026-11-30T18:00:00Z',
           chatId: GROUP_A,
           winners: [ALICE_LID],
           losers: [DAVE_LID],
           sets: [[6, 4], [6, 3]],
           ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.70, to: 3.74, delta: 0.04 }]
         },
-        // Nov 22 (Sun, weekend): 2-0 sets, 12-5 games (+7G) -> 3.74 -> 3.79
+        // Dec 6 (Sun, weekend): 2-0 sets, 12-5 games (+7G) -> 3.70 -> 3.79
         {
           id: 'd1',
-          date: '2026-11-22T18:00:00Z',
+          date: '2026-12-06T18:00:00Z',
           chatId: GROUP_A,
           winners: [ALICE_LID],
           losers: [BOB_LID],
           sets: [[6, 2], [6, 3]],
-          ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.74, to: 3.79, delta: 0.05 }]
+          ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.70, to: 3.79, delta: 0.09 }]
         },
-        // Dec 2 (Wed, weekday): Split day across 2 matches (1-1 sets in m1? Let's do 1-2 sets L then 2-0 sets W -> total 3-2)
-        // Let's make Dec 2 a pure loss 0-2 (3-6, 4-6 -> -5G), 3.79 -> 3.75
+        // Dec 2 (Wed, weekday): pure loss 0-2 (3-6, 4-6 -> -5G), 3.74 -> 3.70
         {
           id: 'd2',
           date: '2026-12-02T18:00:00Z',
@@ -178,7 +178,7 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
           winners: [CAROL_LID],
           losers: [ALICE_LID],
           sets: [[6, 3], [6, 4]],
-          ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.79, to: 3.75, delta: -0.04 }]
+          ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.74, to: 3.70, delta: -0.04 }]
         },
         // Dec 9 (Wed, weekday): Split day 1-1 sets (6-4, 4-6)
         {
@@ -208,6 +208,15 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
           losers: [DAVE_LID],
           sets: [[6, 4]],
           ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.81, to: 3.84, delta: 0.03 }]
+        },
+        // Future day Dec 18 (after FIXED_WED Dec 16) -> should be ignored
+        {
+          id: 'dfut',
+          date: '2026-12-18T18:00:00Z',
+          chatId: GROUP_A,
+          winners: [ALICE_LID],
+          losers: [DAVE_LID],
+          sets: [[6, 0], [6, 0]]
         }
       ]);
 
@@ -224,13 +233,15 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       ]);
 
       const player = { id: ALICE_LID, name: 'Alice', rating: 3.85 };
-      const trend = playerTrendCard.computeTrendWindowStats(player, GROUP_A, { mode: 'daily', now: FIXED_SAT });
+      const trend = playerTrendCard.computeTrendWindowStats(player, GROUP_A, { mode: 'daily', now: FIXED_WED });
 
       assert.equal(trend.mode, 'daily');
-      assert.equal(trend.startKey, '2026-11-19');
-      assert.equal(trend.endKey, '2026-12-19');
+      assert.equal(trend.monthLabel, 'December 2026');
+      assert.equal(trend.startKey, '2026-12-01');
+      assert.equal(trend.endKey, '2026-12-16');
+      assert.equal(trend.monthEndKey, '2026-12-31');
       assert.equal(trend.days.length, 31);
-      assert.equal(trend.elapsedDaysCount, 31);
+      assert.equal(trend.elapsedDaysCount, 16);
       assert.equal(trend.playDaysCount, 4);
       assert.equal(trend.totalMatches, 5);
       assert.equal(trend.setsWon, 6);
@@ -251,26 +262,39 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       assert.equal(trend.startRating, 3.74);
       assert.equal(trend.endRating, 3.84);
       assert.equal(trend.ratingDelta, 0.10);
+      assert.equal(trend.days.find((d) => d.dateKey === '2026-12-16').isToday, true);
+      assert.equal(trend.days.find((d) => d.dateKey === '2026-12-18').isFuture, true);
+      assert.equal(trend.days.find((d) => d.dateKey === '2026-12-18').played, false);
+      assert.equal(trend.days.find((d) => d.dateKey === '2026-12-18').rating, null);
 
       // Verify --all picks up GROUP_B match on Dec 12
-      const allTrend = playerTrendCard.computeTrendWindowStats(player, GROUP_A, { mode: 'daily', now: FIXED_SAT, allTime: true });
+      const allTrend = playerTrendCard.computeTrendWindowStats(player, GROUP_A, { mode: 'daily', now: FIXED_WED, allTime: true });
       assert.equal(allTrend.playDaysCount, 5);
       assert.equal(allTrend.setsWon, 8);
     });
 
-    it('computes 5-week (35-cell Sun–Sat) monthly calendar window with future cells & day-of-week win rates', () => {
+    it('computes current calendar month Sun–Sat grid, ignores prior-month scores (seeding rating) & future days', () => {
       // Now = Wednesday Dec 16, 2026.
-      // Current week is Sun Dec 13 .. Sat Dec 19.
-      // 4 prior weeks start Sun Nov 15, 2026.
+      // Dec 1, 2026 is Tue -> grid starts Sun Nov 29, 2026.
+      // Dec 31, 2026 is Thu -> grid ends Sat Jan 2, 2027 (35 cells, 5 Sun–Sat rows).
       stats.saveGroupScores(GROUP_A, [
         {
           id: 'm1',
-          date: '2026-11-18T18:00:00Z', // Wed Nov 18
+          date: '2026-11-30T18:00:00Z', // Mon Nov 30 (in leading grid padding, NOT December -> seeds startRating only!)
           chatId: GROUP_A,
           winners: [ALICE_LID],
           losers: [BOB_LID],
           sets: [[6, 3], [6, 4]],
           ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.78, to: 3.82, delta: 0.04 }]
+        },
+        {
+          id: 'mWed',
+          date: '2026-12-09T18:00:00Z', // Wed Dec 9
+          chatId: GROUP_A,
+          winners: [ALICE_LID],
+          losers: [BOB_LID],
+          sets: [[6, 3], [6, 4]],
+          ratingChanges: [{ id: ALICE_LID, name: 'Alice', from: 3.82, to: 3.86, delta: 0.04 }]
         },
         {
           id: 'm2',
@@ -296,20 +320,33 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       const trend = playerTrendCard.computeTrendWindowStats(player, GROUP_A, { mode: 'monthly', now: FIXED_WED });
 
       assert.equal(trend.mode, 'monthly');
-      assert.equal(trend.startKey, '2026-11-15');
+      assert.equal(trend.monthLabel, 'December 2026');
+      assert.equal(trend.startKey, '2026-12-01');
+      assert.equal(trend.gridStartKey, '2026-11-29');
       assert.equal(trend.endKey, '2026-12-16');
-      assert.equal(trend.gridEndKey, '2026-12-19');
+      assert.equal(trend.monthEndKey, '2026-12-31');
+      assert.equal(trend.gridEndKey, '2027-01-02');
       assert.equal(trend.days.length, 35);
       assert.equal(trend.days[0].dow, 0); // Sunday
       assert.equal(trend.days[34].dow, 6); // Saturday
-      assert.equal(trend.elapsedDaysCount, 32); // Nov 15 .. Dec 16 inclusive
+      assert.equal(trend.elapsedDaysCount, 16); // Dec 1 .. Dec 16 inclusive
       assert.equal(trend.playDaysCount, 2);
+      assert.equal(trend.startRating, 3.82);
+      assert.equal(trend.endRating, 3.79);
+      assert.equal(trend.ratingDelta, -0.03);
+
+      const nov30Cell = trend.days.find((d) => d.dateKey === '2026-11-30');
+      assert.equal(nov30Cell.inMonth, false);
+      assert.equal(nov30Cell.played, false);
+      assert.equal(nov30Cell.rating, null);
 
       const todayCell = trend.days.find((d) => d.dateKey === '2026-12-16');
+      assert.equal(todayCell.inMonth, true);
       assert.equal(todayCell.isToday, true);
       assert.equal(todayCell.isFuture, false);
 
       const dec18Cell = trend.days.find((d) => d.dateKey === '2026-12-18');
+      assert.equal(dec18Cell.inMonth, true);
       assert.equal(dec18Cell.isFuture, true);
       assert.equal(dec18Cell.played, false);
       assert.equal(dec18Cell.rating, null);
@@ -324,6 +361,40 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       assert.equal(trend.dowStats[3].setsL, 0);
       assert.equal(trend.dowStats[3].winPct, 100);
       assert.equal(trend.dowStats[0].winPct, null);
+    });
+
+    it('handles 4-row (Feb 2026) and 6-row (Aug 2026) calendar months cleanly', () => {
+      const player = { id: ALICE_LID, name: 'Alice', rating: 3.85 };
+      const feb = playerTrendCard.computeTrendWindowStats(player, GROUP_A, {
+        mode: 'monthly',
+        now: new Date('2026-02-15T20:00:00Z')
+      });
+      assert.equal(feb.monthLabel, 'February 2026');
+      assert.equal(feb.days.length, 28); // 4 Sun–Sat rows
+      assert.equal(feb.elapsedDaysCount, 15);
+
+      const aug = playerTrendCard.computeTrendWindowStats(player, GROUP_A, {
+        mode: 'monthly',
+        now: new Date('2026-08-20T20:00:00Z')
+      });
+      assert.equal(aug.monthLabel, 'August 2026');
+      assert.equal(aug.days.length, 42); // 6 Sun–Sat rows
+      assert.equal(aug.elapsedDaysCount, 20);
+    });
+
+    it('handles the 1st of the month cleanly in daily mode (single elapsed day)', async () => {
+      const res = await playerTrendCard.handleDailyTrendCommand({
+        sock: null,
+        chatId: GROUP_A,
+        senderJid: ALICE_LID,
+        sender: 'Alice',
+        rawArgs: '',
+        now: new Date('2026-12-01T20:00:00Z')
+      });
+      assert.equal(res.trend.rangeLabel, 'Dec 1, 2026');
+      assert.equal(res.trend.elapsedDaysCount, 1);
+      assert.equal(res.trend.days.length, 31);
+      assert.ok(Buffer.isBuffer(res.image));
     });
   });
 
@@ -376,10 +447,11 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
         trend: dailyRes.trend,
         groupLabel: 'Bot-testing'
       }, { returnSvg: true }).svg;
-      assert.match(dailySvg, /DAILY TREND • LAST 31 DAYS/);
+      assert.match(dailySvg, /DAILY TREND • DECEMBER 2026/);
       assert.match(dailySvg, /<image href="data:image\/png;base64,/);
       assert.match(dailySvg, /NTRP RATING PROGRESSION BY DAY/);
-      assert.match(dailySvg, /DAILY SETS WON vs LOST \(LAST 31 DAYS\)/);
+      assert.match(dailySvg, /DAILY SETS WON vs LOST \(DECEMBER 2026\)/);
+      assert.match(dailySvg, /DEC TOTALS/);
 
       const monthlyRes = await playerTrendCard.handleMonthlyTrendCommand({
         sock: null,
@@ -398,11 +470,24 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
         trend: monthlyRes.trend,
         groupLabel: 'Bot-testing'
       }, { returnSvg: true }).svg;
-      assert.match(monthlySvg, /MONTHLY TREND • LAST 5 WEEKS/);
+      assert.match(monthlySvg, /MONTHLY TREND • DECEMBER 2026/);
       assert.match(monthlySvg, />BP<\/text>/); // Bob Park monogram fallback
-      assert.match(monthlySvg, /5-WEEK PLAY HEATMAP/);
+      assert.match(monthlySvg, /DECEMBER 2026 PLAY HEATMAP/);
       assert.match(monthlySvg, /DAY-OF-WEEK SET WIN RATE/);
       assert.match(monthlySvg, /TODAY/);
+
+      // Verify 6-row month PNG renders cleanly
+      const augRes = await playerTrendCard.handleMonthlyTrendCommand({
+        sock: null,
+        chatId: GROUP_A,
+        senderJid: ALICE_LID,
+        sender: 'Alice',
+        rawArgs: '',
+        now: new Date('2026-08-20T20:00:00Z')
+      });
+      assert.ok(Buffer.isBuffer(augRes.image));
+      assert.equal(augRes.trend.days.length, 42);
+      assert.deepEqual([...augRes.image.slice(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     });
 
     it('renders cleanly with 0 matches for both commands', async () => {
@@ -496,8 +581,8 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       assert.equal(sent.length, 1);
       assert.equal(sent[0].jid, GROUP_A);
       assert.ok(Buffer.isBuffer(sent[0].payload.image));
-      assert.match(dailyToolReply, /Daily trend \(31-day\) infographic sent to the chat/);
-      assert.match(dailyToolReply, /Bob \(Last 31 Days .*\): 1 play day, 2-0 sets, 12-5 games \(\+7\)/);
+      assert.match(dailyToolReply, /Daily trend \(current month\) infographic sent to the chat/);
+      assert.match(dailyToolReply, /Bob \(Current Month .*\): 1 play day, 2-0 sets, 12-5 games \(\+7\)/);
 
       const monthlyToolReply = await executeTool(
         mockSock,
@@ -509,8 +594,8 @@ describe('Player Daily & Monthly Trend Cards (!dailytrend & !monthlytrend)', () 
       );
       assert.equal(sent.length, 2);
       assert.ok(Buffer.isBuffer(sent[1].payload.image));
-      assert.match(monthlyToolReply, /Monthly trend \(5-week\) infographic sent to the chat/);
-      assert.match(monthlyToolReply, /Bob \(Last 5 Weeks .*\): 1 play day, 2-0 sets, 12-5 games \(\+7\)/);
+      assert.match(monthlyToolReply, /Monthly trend \(current month\) infographic sent to the chat/);
+      assert.match(monthlyToolReply, /Bob \(Current Month .*\): 1 play day, 2-0 sets, 12-5 games \(\+7\)/);
     });
 
     it('documents !dailytrend and !monthlytrend in overview and !help topic output', () => {
